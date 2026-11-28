@@ -4,8 +4,15 @@
 
 **Nusa IDXAPP adalah terminal desktop sumber terbuka berbasis Rust untuk memantau pasar kripto dan mengelola perdagangan spot di Indodax.** Dalam satu aplikasi, Anda dapat membaca grafik candlestick, memantau buku order, menandai pair favorit, menemukan lonjakan volume, melihat berita aset, serta mengirim pesanan limit beli dan jual. Proyek independen ini memakai antarmuka berbahasa Indonesia dan mengikuti daftar pair IDR dan USDT dari Indodax.
 
+## Tampilan aplikasi
+
+![Terminal Nusa IDXAPP di Windows dengan grafik BTC/IDR dan buku order yang menampilkan harga, jumlah aset, serta total rupiah](assets/screenshots/terminal.jpg)
+
+Terminal dengan grafik candlestick BTC/IDR dan buku order beli dan jual. Tampilan ini dapat dibuka tanpa API Key.
+
 ## Daftar isi
 
+- [Tampilan aplikasi](#tampilan-aplikasi)
 - [Instalasi Windows](#instalasi-windows)
 - [Cara menggunakan](#cara-menggunakan)
 - [Menghubungkan API Key Indodax](#menghubungkan-api-key-indodax)
@@ -17,7 +24,7 @@
 
 ## Instalasi Windows
 
-Untuk menjalankan Nusa IDXAPP v0.2.2 dari GitHub, ikuti [langkah build Windows x64](#membangun-dari-kode-sumber), lalu buka `target\release\nusa-idxapp.exe`. Executable dapat dibuka langsung dari File Explorer. Gunakan koneksi internet untuk memuat data pasar dan berita.
+Untuk menjalankan Nusa IDXAPP v0.2.3 dari GitHub, ikuti [langkah build Windows x64](#membangun-dari-kode-sumber), lalu buka `target\release\nusa-idxapp.exe`. Executable dapat dibuka langsung dari File Explorer. Gunakan koneksi internet untuk memuat data pasar dan berita.
 
 Paket siap pakai, jika tersedia, dapat diunduh dari bagian **Assets** pada halaman [GitHub Releases](https://github.com/edgarcia-id/Nusa-IDXAPP/releases).
 

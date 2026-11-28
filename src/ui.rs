@@ -353,10 +353,24 @@ impl App {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let (status, color) = self.account_status();
-                        if ui
-                            .button(RichText::new(format!("●  {status}")).color(color))
-                            .clicked()
-                        {
+                        let dot_radius = 3.5;
+                        let mut label = egui::text::LayoutJob::default();
+                        label.append(
+                            status,
+                            2.0 * dot_radius + 7.0,
+                            egui::TextFormat {
+                                font_id: egui::TextStyle::Button.resolve(ui.style()),
+                                color,
+                                ..Default::default()
+                            },
+                        );
+                        let button = ui.button(label);
+                        let dot_center = egui::pos2(
+                            button.rect.left() + ui.spacing().button_padding.x + dot_radius,
+                            button.rect.center().y,
+                        );
+                        ui.painter().circle_filled(dot_center, dot_radius, color);
+                        if button.clicked() {
                             self.open_tab(Tab::Account);
                         }
                     });
