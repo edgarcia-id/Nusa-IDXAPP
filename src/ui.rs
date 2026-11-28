@@ -1,0 +1,2076 @@
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, FontFamily, Frame, Layout, Margin, RichText, Sense, Stroke,
+};
+use zeroize::Zeroize;
+
+use crate::favorites::Favorites;
+use crate::worker::{
+    ApiVersion, BalanceView, CandleView, Command, Event, MarketView, NewsView, OrderDraft,
+    OrderView, PairView, ScanConfig, Side, SpikeView, Timeframe, Worker,
+};
+
+const BACKGROUND: Color32 = Color32::from_rgb(8, 15, 25);
+const SURFACE: Color32 = Color32::from_rgb(13, 23, 36);
+const SURFACE_ALT: Color32 = Color32::from_rgb(21, 34, 50);
+const CHART_SURFACE: Color32 = Color32::from_rgb(10, 19, 30);
+const BORDER: Color32 = Color32::from_rgb(32, 49, 68);
+const TEXT: Color32 = Color32::from_rgb(229, 238, 247);
+const MUTED: Color32 = Color32::from_rgb(151, 172, 194);
+const ACCENT: Color32 = Color32::from_rgb(91, 225, 212);
+const GREEN: Color32 = Color32::from_rgb(109, 221, 171);
+const RED: Color32 = Color32::from_rgb(251, 144, 155);
+const AMBER: Color32 = Color32::from_rgb(245, 198, 123);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Markets,
+    Scan,
+    News,
+    Account,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TradeRail {
+    Order,
+    Depth,
+}
+
+enum Feed<T> {
+    Idle,
+    Loading,
+    Ready(Vec<T>),
+    Failed(String),
+}
+
+impl<T> From<Result<Vec<T>, String>> for Feed<T> {
+    fn from(result: Result<Vec<T>, String>) -> Self {
+        match result {
+            Ok(values) => Self::Ready(values),
+            Err(error) => Self::Failed(error),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Connection {
+    Offline,
+    Connecting,
+    Online,
+    Disconnecting,
+}
+
+#[derive(Clone, Copy)]
+enum PendingAction {
+    Submit,
+    Cancel,
+}
+
+enum Review {
+    Submit {
+        order: OrderDraft,
+        symbol: String,
+        base: String,
+        quote: String,
+        total: String,
+    },
+    Cancel {
+        order: OrderView,
+        symbol: String,
+    },
+}
+
+pub struct App {
+    worker: Worker,
+    brand: Option<egui::TextureHandle>,
+    tab: Tab,
+    rail: TradeRail,
+    timeframe: Timeframe,
+    candles: Feed<CandleView>,
+    news: Feed<NewsView>,
+    connection: Connection,
+    markets: Vec<PairView>,
+    selected: String,
+    market_query: String,
+    quote_filter: String,
+    favorites: Favorites,
+    favorites_only: bool,
+    book: Option<MarketView>,
+    balances: Vec<BalanceView>,
+    orders: Vec<OrderView>,
+    orders_pair: String,
+    orders_current: bool,
+    scan: ScanConfig,
+    scan_status: String,
+    spikes: Vec<SpikeView>,
+    api_version: ApiVersion,
+    api_key: String,
+    api_secret: String,
+    side: Side,
+    price: String,
+    amount: String,
+    validation: Option<String>,
+    review: Option<Review>,
+    pending: Option<PendingAction>,
+    notice: Option<(String, bool)>,
+}
+
+impl App {
+    pub fn new(context: &eframe::CreationContext<'_>, worker: Worker) -> Self {
+        install_theme(&context.egui_ctx);
+        let (favorites, favorite_notice) = Favorites::load();
+
+        Self {
+            worker,
+            brand: crate::brand_icon().map(|icon| {
+                let pixels = egui::ColorImage::from_rgba_unmultiplied(
+                    [icon.width as usize, icon.height as usize],
+                    &icon.rgba,
+                );
+                context
+                    .egui_ctx
+                    .load_texture("nusa_brand", pixels, egui::TextureOptions::LINEAR)
+            }),
+            tab: Tab::Markets,
+            rail: TradeRail::Order,
+            timeframe: Timeframe::H1,
+            candles: Feed::Idle,
+            news: Feed::Idle,
+            connection: Connection::Offline,
+            markets: Vec::new(),
+            selected: String::new(),
+            market_query: String::new(),
+            quote_filter: String::new(),
+            favorites,
+            favorites_only: false,
+            book: None,
+            balances: Vec::new(),
+            orders: Vec::new(),
+            orders_pair: String::new(),
+            orders_current: false,
+            scan: ScanConfig::default(),
+            scan_status: "Menunggu data pasar…".into(),
+            spikes: Vec::new(),
+            api_version: ApiVersion::V2,
+            api_key: String::new(),
+            api_secret: String::new(),
+            side: Side::Buy,
+            price: String::new(),
+            amount: String::new(),
+            validation: None,
+            review: None,
+            pending: None,
+            notice: favorite_notice.map(|message| (message, true)),
+        }
+    }
+
+    fn send(&mut self, command: Command) -> bool {
+        match self.worker.send(command) {
+            Ok(()) => true,
+            Err(error) => {
+                self.notice = Some((error.to_string(), true));
+                false
+            }
+        }
+    }
+
+    fn receive(&mut self, context: &egui::Context) {
+        for _ in 0..100 {
+            let Some(event) = self.worker.poll() else {
+                return;
+            };
+            match event {
+                Event::Markets(mut pairs) => {
+                    pairs.sort_by(|left, right| {
+                        (&left.base, &left.quote).cmp(&(&right.base, &right.quote))
+                    });
+                    self.markets = pairs;
+                    if !self.markets.iter().any(|pair| pair.id == self.selected) {
+                        let next_pair = self
+                            .markets
+                            .iter()
+                            .find(|pair| {
+                                pair.base.eq_ignore_ascii_case("btc")
+                                    && pair.quote.eq_ignore_ascii_case("idr")
+                            })
+                            .or_else(|| self.markets.first())
+                            .map(|pair| pair.id.clone());
+                        if let Some(pair) = next_pair {
+                            self.select_pair(pair);
+                        }
+                    }
+                }
+                Event::Market(book) if book.id == self.selected => self.book = Some(book),
+                Event::Market(_) => {}
+                Event::Candles {
+                    pair,
+                    timeframe,
+                    result,
+                } => {
+                    if pair == self.selected && timeframe == self.timeframe {
+                        self.candles = result.into();
+                    }
+                }
+                Event::News { pair, result } => {
+                    if pair == self.selected {
+                        self.news = result.into();
+                    }
+                }
+                Event::Account {
+                    pair,
+                    balances,
+                    orders,
+                    orders_current,
+                } if self.connection == Connection::Online => {
+                    self.balances = balances;
+                    if pair == self.selected {
+                        self.orders = orders;
+                        self.orders_pair = pair;
+                        self.orders_current = orders_current;
+                    }
+                }
+                Event::Account { .. } => {}
+                Event::Connected => {
+                    self.connection = Connection::Online;
+                }
+                Event::Disconnected => {
+                    self.connection = Connection::Offline;
+                    self.balances.clear();
+                    self.orders.clear();
+                    self.orders_pair.clear();
+                    self.orders_current = false;
+                }
+                Event::ConnectionFailed(message) => {
+                    self.connection = Connection::Offline;
+                    self.notice = Some((message, true));
+                }
+                Event::Spikes(spikes) => self.spikes = spikes,
+                Event::ScanStatus(status) => self.scan_status = status,
+                Event::Notice(message) => self.notice = Some((message, false)),
+                Event::Error(message) => self.notice = Some((message, true)),
+                Event::ActionFinished { message, error } => {
+                    self.orders_current = false;
+                    if matches!(self.pending.take(), Some(PendingAction::Submit)) && !error {
+                        self.price.clear();
+                        self.amount.clear();
+                        self.validation = None;
+                    }
+                    self.notice = Some((message, error));
+                }
+            }
+        }
+        context.request_repaint();
+    }
+
+    fn select_pair(&mut self, pair: String) {
+        if pair == self.selected {
+            return;
+        }
+        if self.send(Command::SelectMarket(pair.clone())) {
+            self.selected = pair;
+            self.book = None;
+            self.candles = Feed::Loading;
+            self.news = Feed::Idle;
+            if self.tab == Tab::News {
+                self.load_news(false);
+            }
+            self.orders.clear();
+            self.orders_pair.clear();
+            self.orders_current = false;
+            self.price.clear();
+            self.amount.clear();
+            self.validation = None;
+        }
+    }
+
+    fn open_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        if tab == Tab::News && matches!(self.news, Feed::Idle) {
+            self.load_news(false);
+        }
+    }
+
+    fn load_news(&mut self, refresh: bool) {
+        let command = if refresh {
+            Command::RefreshNews
+        } else {
+            Command::RequestNews
+        };
+        if !self.selected.is_empty() && self.send(command) {
+            self.news = Feed::Loading;
+        }
+    }
+
+    fn select_timeframe(&mut self, timeframe: Timeframe) {
+        if !self.selected.is_empty() && self.send(Command::SelectTimeframe(timeframe)) {
+            self.timeframe = timeframe;
+            self.candles = Feed::Loading;
+        }
+    }
+
+    fn pair_symbol(&self, id: &str) -> String {
+        self.markets
+            .iter()
+            .find(|pair| pair.id == id)
+            .map_or_else(|| id.to_uppercase(), symbol)
+    }
+
+    fn account_status(&self) -> (&'static str, Color32) {
+        match self.connection {
+            Connection::Online => ("API terhubung", GREEN),
+            Connection::Connecting => ("Menghubungkan…", AMBER),
+            Connection::Disconnecting => ("Memutus koneksi…", AMBER),
+            Connection::Offline => ("API belum terhubung", MUTED),
+        }
+    }
+
+    fn header(&mut self, context: &egui::Context) {
+        egui::TopBottomPanel::top("nusa_header")
+            .frame(
+                Frame::new()
+                    .fill(SURFACE)
+                    .inner_margin(Margin::symmetric(18, 10)),
+            )
+            .show(context, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(brand) = &self.brand {
+                        ui.image((brand.id(), egui::vec2(30.0, 30.0)));
+                    }
+                    ui.label(RichText::new("Nusa IDXAPP").size(21.0).strong());
+                    ui.add_space(15.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    for (tab, label) in [
+                        (Tab::Markets, "Terminal"),
+                        (Tab::Scan, "Pemindai volume"),
+                        (Tab::News, "Berita"),
+                        (Tab::Account, "Akun & pesanan"),
+                    ] {
+                        if ui.add(selector(label, self.tab == tab)).clicked() {
+                            self.open_tab(tab);
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (status, color) = self.account_status();
+                        if ui
+                            .button(RichText::new(format!("●  {status}")).color(color))
+                            .clicked()
+                        {
+                            self.open_tab(Tab::Account);
+                        }
+                    });
+                });
+            });
+    }
+
+    fn notice_bar(&mut self, ui: &mut egui::Ui) {
+        let Some((message, error)) = self.notice.as_ref() else {
+            return;
+        };
+        let color = if *error { RED } else { GREEN };
+        let mut dismiss = false;
+        surface()
+            .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.55)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    dismiss = ui.small_button("Tutup").clicked();
+                    ui.label(RichText::new(message).color(color));
+                });
+            });
+        if dismiss {
+            self.notice = None;
+        }
+        ui.add_space(12.0);
+    }
+
+    fn workspace_screen(&mut self, ui: &mut egui::Ui) {
+        let list_width = (ui.available_width() * 0.215).clamp(226.0, 290.0);
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(list_width, ui.available_height()),
+                Layout::top_down(Align::Min),
+                |ui| self.market_list(ui),
+            );
+
+            ui.allocate_ui_with_layout(ui.available_size(), Layout::top_down(Align::Min), |ui| {
+                let id = if self.tab == Tab::News {
+                    "news_scroll"
+                } else {
+                    "terminal_scroll"
+                };
+                egui::ScrollArea::vertical()
+                    .id_salt(id)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if self.tab == Tab::News {
+                            self.news_screen(ui);
+                        } else {
+                            self.market_detail(ui);
+                        }
+                    });
+            });
+        });
+    }
+
+    fn toggle_favorite(&mut self, pair: &str) {
+        if let Err(error) = self.favorites.toggle(pair) {
+            self.notice = Some((error, true));
+        }
+    }
+
+    fn market_list(&mut self, ui: &mut egui::Ui) {
+        surface().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Pasar Indodax").size(17.0).strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button("Muat ulang").clicked() {
+                        self.send(Command::RefreshMarkets);
+                    }
+                });
+            });
+            let mut reset_scroll = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.market_query)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Cari aset atau pair"),
+                )
+                .changed();
+            ui.horizontal(|ui| {
+                for (value, label) in [("", "Semua"), ("IDR", "IDR"), ("USDT", "USDT")] {
+                    if ui
+                        .selectable_label(self.quote_filter == value, label)
+                        .clicked()
+                    {
+                        self.quote_filter.clear();
+                        self.quote_filter.push_str(value);
+                        reset_scroll = true;
+                    }
+                }
+            });
+
+            let favorite_count = self.favorites.len();
+            if ui
+                .selectable_label(self.favorites_only, format!("Favorit ({favorite_count})"))
+                .on_hover_text("Tampilkan hanya pair yang dibintangi")
+                .clicked()
+            {
+                self.favorites_only = !self.favorites_only;
+                reset_scroll = true;
+            }
+
+            let query = normalize_search(&self.market_query);
+            let matches: Vec<&PairView> = self
+                .markets
+                .iter()
+                .filter(|pair| {
+                    (!self.favorites_only || self.favorites.contains(&pair.id))
+                        && (self.quote_filter.is_empty()
+                            || pair.quote.eq_ignore_ascii_case(&self.quote_filter))
+                        && (query.is_empty()
+                            || normalize_search(&pair.id).contains(&query)
+                            || normalize_search(&pair.name).contains(&query)
+                            || normalize_search(&symbol(pair)).contains(&query))
+                })
+                .collect();
+
+            ui.horizontal(|ui| {
+                ui.label(quiet(format!("{} pair", matches.len())).size(12.0));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(quiet("Harga terakhir").size(12.0));
+                });
+            });
+            ui.separator();
+            if matches.is_empty() {
+                let message = if self.favorites_only && favorite_count == 0 {
+                    "Belum ada favorit. Matikan filter Favorit lalu klik bintang di samping pair."
+                } else if self.markets.is_empty() {
+                    "Menunggu daftar pasar Indodax…"
+                } else if self.favorites_only {
+                    "Tidak ada favorit yang cocok dengan pencarian dan filter saat ini."
+                } else {
+                    "Tidak ada pair yang cocok."
+                };
+                ui.label(quiet(message));
+            }
+
+            let mut chosen = None;
+            let mut starred = None;
+            let scroll = egui::ScrollArea::vertical()
+                .id_salt("market_list_scroll")
+                .auto_shrink([false, false]);
+            let scroll = if reset_scroll {
+                scroll.vertical_scroll_offset(0.0)
+            } else {
+                scroll
+            };
+            scroll.show_rows(ui, 38.0, matches.len(), |ui, range| {
+                for pair in &matches[range] {
+                    let selected = pair.id == self.selected;
+                    let marked = self.favorites.contains(&pair.id);
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 38.0),
+                        Sense::hover(),
+                    );
+                    let star_rect = egui::Rect::from_min_max(
+                        rect.min,
+                        egui::pos2(rect.left() + 29.0, rect.bottom()),
+                    );
+                    let detail_rect = egui::Rect::from_min_max(
+                        egui::pos2(star_rect.right(), rect.top()),
+                        rect.max,
+                    );
+                    let detail = ui.interact(
+                        detail_rect,
+                        ui.make_persistent_id(("market", &pair.id)),
+                        Sense::click(),
+                    );
+                    let star = ui.interact(
+                        star_rect,
+                        ui.make_persistent_id(("market_favorite", &pair.id)),
+                        Sense::click(),
+                    );
+                    let pair_label = symbol(pair);
+                    detail.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::SelectableLabel,
+                            ui.is_enabled(),
+                            selected,
+                            &pair_label,
+                        )
+                    });
+
+                    if selected || detail.hovered() || star.hovered() {
+                        let color = if selected {
+                            ACCENT.gamma_multiply(0.12)
+                        } else {
+                            SURFACE_ALT
+                        };
+                        ui.painter().rect_filled(rect, CornerRadius::same(6), color);
+                    }
+                    if selected {
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_size(
+                                rect.left_top() + egui::vec2(0.0, 6.0),
+                                egui::vec2(2.0, 26.0),
+                            ),
+                            1,
+                            ACCENT,
+                        );
+                    }
+                    if detail.has_focus() {
+                        ui.painter().rect_stroke(
+                            detail_rect.shrink(1.0),
+                            5,
+                            Stroke::new(1.0_f32, ACCENT),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+
+                    let price = ui.painter().text(
+                        rect.right_top() + egui::vec2(-7.0, 4.0),
+                        egui::Align2::RIGHT_TOP,
+                        optional_number(pair.last),
+                        egui::FontId::monospace(12.0),
+                        TEXT,
+                    );
+                    ui.painter_at(
+                        detail_rect.with_max_x((price.left() - 4.0).max(detail_rect.left())),
+                    )
+                    .text(
+                        detail_rect.left_top() + egui::vec2(3.0, 4.0),
+                        egui::Align2::LEFT_TOP,
+                        &pair_label,
+                        egui::FontId::proportional(13.0),
+                        if selected { ACCENT } else { TEXT },
+                    );
+                    let change = ui.painter().text(
+                        rect.right_bottom() + egui::vec2(-7.0, -4.0),
+                        egui::Align2::RIGHT_BOTTOM,
+                        change_label(pair.change),
+                        egui::FontId::monospace(11.0),
+                        change_color(pair.change),
+                    );
+                    let asset_label = if pair.name.eq_ignore_ascii_case(&pair_label) {
+                        pair.base.to_uppercase()
+                    } else {
+                        pair.name.clone()
+                    };
+                    ui.painter_at(
+                        detail_rect.with_max_x((change.left() - 4.0).max(detail_rect.left())),
+                    )
+                    .text(
+                        detail_rect.left_bottom() + egui::vec2(3.0, -4.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        asset_label,
+                        egui::FontId::proportional(11.0),
+                        MUTED,
+                    );
+
+                    if paint_favorite_control(ui, star, marked, &pair_label, 6.5).clicked() {
+                        starred = Some(pair.id.clone());
+                    } else if detail
+                        .on_hover_text(format!("{pair_label} · {}", pair.name))
+                        .clicked()
+                    {
+                        chosen = Some(pair.id.clone());
+                    }
+                }
+            });
+            if let Some(pair) = starred {
+                self.toggle_favorite(&pair);
+                ui.ctx().request_repaint();
+            } else if let Some(pair) = chosen {
+                self.select_pair(pair);
+            }
+        });
+    }
+
+    fn market_detail(&mut self, ui: &mut egui::Ui) {
+        let Some(pair) = self.markets.iter().find(|pair| pair.id == self.selected) else {
+            surface().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.heading("Terminal perdagangan");
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(quiet("Menunggu daftar pasar Indodax…"));
+                });
+            });
+            return;
+        };
+
+        let pair_id = pair.id.clone();
+        let name = pair.name.clone();
+        let pair_symbol = symbol(pair);
+        let marked = self.favorites.contains(&pair_id);
+        let base = pair.base.to_uppercase();
+        let quote = pair.quote.to_uppercase();
+        let last = pair.last;
+        let change = pair.change;
+        let volume = pair.volume;
+        let high = pair.high;
+        let low = pair.low;
+        let active = pair.active;
+        let constraints = [
+            ("Minimum pesanan", pair.min_notional.clone(), quote.clone()),
+            (
+                "Kelipatan harga",
+                pair.price_increment.clone(),
+                quote.clone(),
+            ),
+            (
+                "Kelipatan jumlah",
+                pair.quantity_increment.clone(),
+                base.clone(),
+            ),
+        ];
+
+        surface().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&pair_symbol).size(31.0).strong());
+                if favorite_button(ui, marked, &pair_symbol).clicked() {
+                    self.toggle_favorite(&pair_id);
+                    ui.ctx().request_repaint();
+                }
+                if !name.is_empty() && !name.eq_ignore_ascii_case(&pair_symbol) {
+                    ui.label(quiet(&name));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (label, color) = if active {
+                        ("Pasar aktif", GREEN)
+                    } else {
+                        ("Pasar nonaktif", AMBER)
+                    };
+                    ui.label(RichText::new(label).color(color).size(12.0));
+                });
+            });
+            ui.add_space(2.0);
+            ui.columns(3, |columns| {
+                metric(
+                    &mut columns[0],
+                    "Harga terakhir",
+                    with_unit(last, &quote),
+                    TEXT,
+                );
+                metric(
+                    &mut columns[1],
+                    "Perubahan 24 jam",
+                    change_label(change),
+                    change_color(change),
+                );
+                metric(
+                    &mut columns[2],
+                    "Volume 24 jam",
+                    with_unit(volume, &quote),
+                    TEXT,
+                );
+            });
+        });
+        ui.add_space(11.0);
+
+        let render_analysis = |app: &mut Self, ui: &mut egui::Ui| {
+            app.chart_card(ui, &base, &quote);
+            ui.add_space(11.0);
+            app.market_context(ui, &quote, high, low);
+        };
+        let render_trade = |app: &mut Self, ui: &mut egui::Ui| {
+            surface().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    for (rail, label) in [
+                        (TradeRail::Order, "Transaksi"),
+                        (TradeRail::Depth, "Order book"),
+                    ] {
+                        if ui.add(selector(label, app.rail == rail)).clicked() {
+                            app.rail = rail;
+                        }
+                    }
+                });
+                ui.separator();
+                match app.rail {
+                    TradeRail::Order => {
+                        app.order_form(ui, &pair_symbol, &base, &quote, active, &constraints)
+                    }
+                    TradeRail::Depth => app.order_book(ui, &base, &quote),
+                }
+            });
+        };
+
+        if ui.available_width() >= 712.0 {
+            let trade_width = (ui.available_width() * 0.31).clamp(269.0, 326.0);
+            let chart_width = ui.available_width() - trade_width - ui.spacing().item_spacing.x;
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(chart_width, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| render_analysis(self, ui),
+                );
+                ui.allocate_ui_with_layout(
+                    egui::vec2(trade_width, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| render_trade(self, ui),
+                );
+            });
+        } else {
+            render_analysis(self, ui);
+            ui.add_space(11.0);
+            render_trade(self, ui);
+        }
+    }
+
+    fn chart_card(&mut self, ui: &mut egui::Ui, base: &str, quote: &str) {
+        let mut choose = None;
+        surface().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Grafik harga").size(19.0).strong());
+                ui.add_space(5.0);
+                for (timeframe, label) in [
+                    (Timeframe::H1, "1 jam"),
+                    (Timeframe::H4, "4 jam"),
+                    (Timeframe::D1, "1 hari"),
+                    (Timeframe::W1, "7 hari"),
+                ] {
+                    if ui
+                        .add(selector(label, self.timeframe == timeframe))
+                        .clicked()
+                        && self.timeframe != timeframe
+                    {
+                        choose = Some(timeframe);
+                    }
+                }
+            });
+            let interval = match self.timeframe {
+                Timeframe::H1 => "1 menit",
+                Timeframe::H4 => "5 menit",
+                Timeframe::D1 => "30 menit",
+                Timeframe::W1 => "1 jam",
+            };
+            ui.label(
+                quiet(format!(
+                    "Lilin {interval}   ·   Harga ({quote})   ·   Volume ({base})   ·   WIB"
+                ))
+                .size(12.0),
+            );
+
+            match &self.candles {
+                Feed::Ready(values) if !values.is_empty() => candle_chart(ui, values, quote, base),
+                Feed::Ready(_) => {
+                    chart_message(ui, "Belum ada data harga untuk rentang ini.", false)
+                }
+                Feed::Loading | Feed::Idle => {
+                    chart_message(ui, "Memuat riwayat harga Indodax…", true)
+                }
+                Feed::Failed(error) => {
+                    chart_message(ui, error, false);
+                    if ui.small_button("Coba lagi").clicked() {
+                        choose = Some(self.timeframe);
+                    }
+                }
+            };
+        });
+        if let Some(timeframe) = choose {
+            self.select_timeframe(timeframe);
+        }
+    }
+
+    fn market_context(&self, ui: &mut egui::Ui, quote: &str, high: Option<f64>, low: Option<f64>) {
+        let spread = self
+            .book
+            .as_ref()
+            .and_then(|book| book.bids.first().zip(book.asks.first()))
+            .map(|(bid, ask)| ask.0 - bid.0);
+        surface().show(ui, |ui| {
+            ui.label(RichText::new("Ringkasan pasar").size(16.0).strong());
+            ui.columns(3, |columns| {
+                metric(
+                    &mut columns[0],
+                    "Tertinggi 24 jam",
+                    with_unit(high, quote),
+                    TEXT,
+                );
+                metric(
+                    &mut columns[1],
+                    "Terendah 24 jam",
+                    with_unit(low, quote),
+                    TEXT,
+                );
+                metric(&mut columns[2], "Spread", with_unit(spread, quote), TEXT);
+            });
+        });
+    }
+
+    fn news_screen(&mut self, ui: &mut egui::Ui) {
+        let pair = self.pair_symbol(&self.selected);
+        let mut refresh = false;
+        surface().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Berita pasar").size(24.0).strong());
+                if !pair.is_empty() {
+                    ui.label(RichText::new(&pair).color(ACCENT).strong());
+                    let selected = self.selected.clone();
+                    if favorite_button(ui, self.favorites.contains(&selected), &pair).clicked() {
+                        self.toggle_favorite(&selected);
+                        ui.ctx().request_repaint();
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    refresh = ui
+                        .add_enabled(
+                            !pair.is_empty() && !matches!(self.news, Feed::Loading),
+                            egui::Button::new("Perbarui berita"),
+                        )
+                        .clicked();
+                });
+            });
+            ui.label(quiet(
+                "Pilih pair di daftar pasar untuk mencari berita aset tersebut.",
+            ));
+        });
+        if refresh {
+            self.load_news(true);
+        }
+        ui.add_space(11.0);
+
+        match &self.news {
+            Feed::Ready(news) if !news.is_empty() => {
+                for story in news {
+                    news_card(ui, story);
+                    ui.add_space(8.0);
+                }
+            }
+            state => {
+                surface().show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    match state {
+                        Feed::Idle => {
+                            ui.label(quiet("Pilih pair untuk memuat berita."));
+                        }
+                        Feed::Loading => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(quiet("Mencari berita terbaru…"));
+                            });
+                        }
+                        Feed::Ready(_) => {
+                            ui.label(quiet("Tidak ada berita yang ditemukan untuk aset ini."));
+                        }
+                        Feed::Failed(error) => {
+                            ui.label(RichText::new(error).color(AMBER));
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    fn order_book(&self, ui: &mut egui::Ui, base: &str, quote: &str) {
+        let Some(book) = &self.book else {
+            ui.label(quiet("Memuat antrean beli dan jual…"));
+            return;
+        };
+
+        ui.label(
+            quiet(format!(
+                "Diperbarui {}",
+                wib_time(book.updated_at, "%H:%M:%S WIB")
+            ))
+            .size(12.0),
+        );
+
+        let maximum = book
+            .asks
+            .iter()
+            .take(6)
+            .chain(book.bids.iter().take(6))
+            .filter_map(|(_, size)| size.is_finite().then_some(*size))
+            .fold(0.0, f64::max);
+
+        book_side(ui, "Jual", &book.asks, RED, base, quote, maximum);
+        if let Some((bid, ask)) = book.bids.first().zip(book.asks.first()) {
+            ui.add_space(3.0);
+            ui.label(quiet(format!("Selisih harga  {} {quote}", number(ask.0 - bid.0))).size(12.0));
+            ui.add_space(3.0);
+        }
+        book_side(ui, "Beli", &book.bids, GREEN, base, quote, maximum);
+    }
+
+    fn order_form(
+        &mut self,
+        ui: &mut egui::Ui,
+        pair: &str,
+        base: &str,
+        quote: &str,
+        active: bool,
+        constraints: &[(&str, String, String)],
+    ) {
+        ui.label(RichText::new("Pesanan limit").size(19.0).strong());
+
+        let connected = self.connection == Connection::Online;
+        if !connected && ui.button("Hubungkan API Indodax").clicked() {
+            self.tab = Tab::Account;
+        }
+
+        ui.add_enabled_ui(active && self.pending.is_none(), |ui| {
+            ui.horizontal(|ui| {
+                let buy = matches!(self.side, Side::Buy);
+                if ui
+                    .selectable_label(buy, RichText::new("Beli").color(GREEN))
+                    .clicked()
+                {
+                    self.side = Side::Buy;
+                    self.validation = None;
+                }
+                if ui
+                    .selectable_label(!buy, RichText::new("Jual").color(RED))
+                    .clicked()
+                {
+                    self.side = Side::Sell;
+                    self.validation = None;
+                }
+            });
+
+            ui.label(format!("Harga per {base} ({quote})"));
+            let price = ui.add(
+                egui::TextEdit::singleline(&mut self.price)
+                    .desired_width(f32::INFINITY)
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text("0.00"),
+            );
+            ui.label(format!("Jumlah ({base})"));
+            let amount = ui.add(
+                egui::TextEdit::singleline(&mut self.amount)
+                    .desired_width(f32::INFINITY)
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text("0.00"),
+            );
+            if price.changed() || amount.changed() {
+                self.validation = None;
+            }
+            ui.label(quiet("Gunakan titik untuk pecahan, tanpa pemisah ribuan.").size(12.0));
+
+            for (rule, value, unit) in constraints {
+                if !value.is_empty() && value != "0" {
+                    ui.label(quiet(format!("{rule}  {value} {unit}")).size(12.0));
+                }
+            }
+
+            if let Some(error) = &self.validation {
+                ui.label(RichText::new(error).color(RED));
+            }
+            ui.add_space(5.0);
+            let label = if self.pending.is_some() {
+                "Memproses…"
+            } else {
+                "Tinjau pesanan"
+            };
+            if ui
+                .add_enabled(
+                    connected,
+                    primary_button(label, ACCENT).min_size(egui::vec2(ui.available_width(), 33.0)),
+                )
+                .clicked()
+            {
+                let order = OrderDraft {
+                    pair: self.selected.clone(),
+                    side: self.side,
+                    price: self.price.trim().to_owned(),
+                    amount: self.amount.trim().to_owned(),
+                };
+                match self.worker.review(&order) {
+                    Ok(total) => {
+                        self.review = Some(Review::Submit {
+                            order,
+                            symbol: pair.to_owned(),
+                            base: base.to_owned(),
+                            quote: quote.to_owned(),
+                            total,
+                        });
+                    }
+                    Err(error) => self.validation = Some(error.to_string()),
+                }
+            }
+        });
+
+        if active && connected {
+            let asset = if matches!(self.side, Side::Buy) {
+                quote
+            } else {
+                base
+            };
+            if let Some(balance) = self
+                .balances
+                .iter()
+                .find(|balance| balance.asset.eq_ignore_ascii_case(asset))
+            {
+                ui.label(quiet(format!("Tersedia  {} {asset}", balance.available)).size(12.0));
+            }
+        }
+    }
+
+    fn scanner_screen(&mut self, ui: &mut egui::Ui) {
+        surface().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("Pemindai volume").size(21.0).strong());
+            ui.label(quiet(
+                "Membandingkan nilai transaksi yang sudah terjadi dengan volume historis pair yang sama. Perubahan harga memberi konteks. Sinyal ini tidak menunjukkan niat pelaku pasar.",
+            ));
+            ui.add_space(7.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.scan.enabled, "Aktif");
+                ui.label(quiet("Jendela"));
+                egui::ComboBox::from_id_salt("scan_window")
+                    .selected_text(format!("{} menit", self.scan.window_minutes))
+                    .show_ui(ui, |ui| {
+                        for minutes in [1, 3, 5, 10, 15] {
+                            ui.selectable_value(
+                                &mut self.scan.window_minutes,
+                                minutes,
+                                format!("{minutes} menit"),
+                            );
+                        }
+                    });
+                ui.label(quiet("Ambang"));
+                ui.add(
+                    egui::DragValue::new(&mut self.scan.multiple)
+                        .range(1.1..=50.0)
+                        .speed(0.1)
+                        .suffix("×"),
+                );
+                ui.label(quiet("Min. transaksi"));
+                ui.add(egui::DragValue::new(&mut self.scan.min_trades).range(1..=100_000));
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(quiet("Min. volume IDR"));
+                ui.add(egui::DragValue::new(&mut self.scan.min_idr_volume)
+                    .range(0.0..=1.0e15).speed(50_000.0));
+                ui.label(quiet("Min. volume USDT"));
+                ui.add(egui::DragValue::new(&mut self.scan.min_usdt_volume)
+                    .range(0.0..=1.0e12).speed(1.0));
+                if ui.add(primary_button("Terapkan", ACCENT)).clicked() {
+                    self.send(Command::SetScan(ScanConfig {
+                        enabled: self.scan.enabled,
+                        multiple: self.scan.multiple,
+                        min_trades: self.scan.min_trades,
+                        min_idr_volume: self.scan.min_idr_volume,
+                        min_usdt_volume: self.scan.min_usdt_volume,
+                        window_minutes: self.scan.window_minutes,
+                    }));
+                }
+            });
+            ui.label(RichText::new(&self.scan_status).color(ACCENT).size(13.0));
+        });
+        ui.add_space(10.0);
+
+        surface().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Lonjakan terdeteksi").size(19.0).strong());
+                ui.label(quiet(format!("{} pair", self.spikes.len())));
+            });
+            if self.spikes.is_empty() {
+                ui.label(quiet("Belum ada lonjakan yang memenuhi ambang."));
+                return;
+            }
+
+            let mut chosen = None;
+            egui::ScrollArea::horizontal()
+                .id_salt("scan_results")
+                .show(ui, |ui| {
+                    egui::Grid::new("scan_results_grid")
+                        .striped(true)
+                        .spacing(egui::vec2(15.0, 8.0))
+                        .min_col_width(80.0)
+                        .show(ui, |ui| {
+                            for title in [
+                                "Pair",
+                                "Rasio",
+                                "Volume jendela",
+                                "Volume acuan",
+                                "Harga di jendela",
+                                "Transaksi",
+                                "Akhir jendela",
+                            ] {
+                                ui.label(quiet(title));
+                            }
+                            ui.end_row();
+                            for spike in &self.spikes {
+                                let pair_symbol = self.pair_symbol(&spike.pair);
+                                let quote = self
+                                    .markets
+                                    .iter()
+                                    .find(|pair| pair.id == spike.pair)
+                                    .map(|pair| pair.quote.to_uppercase())
+                                    .unwrap_or_default();
+                                if ui.link(pair_symbol).clicked() {
+                                    chosen = Some(spike.pair.clone());
+                                }
+                                match spike.ratio {
+                                    Some(ratio) => {
+                                        ui.label(figures(
+                                            format!("{}×", number_at(ratio, 1)),
+                                            AMBER,
+                                        ));
+                                    }
+                                    None => {
+                                        ui.label(quiet("Acuan nol"));
+                                    }
+                                }
+                                ui.label(figures(
+                                    format!("{} {quote}", number(spike.volume)),
+                                    TEXT,
+                                ));
+                                ui.label(figures(
+                                    format!("{} {quote}", number(spike.baseline)),
+                                    MUTED,
+                                ));
+                                ui.label(figures(
+                                    change_label(spike.change),
+                                    change_color(spike.change),
+                                ));
+                                ui.label(figures(spike.count.to_string(), TEXT));
+                                ui.label(figures(wib_time(spike.window_end, "%H:%M WIB"), MUTED));
+                                ui.end_row();
+                            }
+                        });
+                });
+            if let Some(pair) = chosen {
+                self.select_pair(pair);
+                self.tab = Tab::Markets;
+            }
+        });
+    }
+
+    fn account_screen(&mut self, ui: &mut egui::Ui) {
+        surface().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Koneksi Indodax").size(21.0).strong());
+                let (text, color) = self.account_status();
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(text).color(color));
+                });
+            });
+
+            if self.connection == Connection::Online {
+                ui.horizontal(|ui| {
+                    if ui.button("Perbarui akun").clicked() {
+                        self.send(Command::RefreshAccount);
+                    }
+                    if ui
+                        .add_enabled(
+                            self.pending.is_none(),
+                            egui::Button::new("Putuskan koneksi"),
+                        )
+                        .clicked()
+                        && self.send(Command::Disconnect)
+                    {
+                        self.connection = Connection::Disconnecting;
+                    }
+                });
+                return;
+            }
+
+            ui.label(quiet("Kredensial hanya disimpan di memori selama sesi."));
+            ui.add_enabled_ui(self.connection == Connection::Offline, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Versi API");
+                    egui::ComboBox::from_id_salt("api_version")
+                        .selected_text(api_label(self.api_version))
+                        .show_ui(ui, |ui| {
+                            for version in [ApiVersion::V2, ApiVersion::V1] {
+                                if ui
+                                    .selectable_label(
+                                        api_label(self.api_version) == api_label(version),
+                                        api_label(version),
+                                    )
+                                    .clicked()
+                                {
+                                    self.api_version = version;
+                                }
+                            }
+                        });
+                });
+                credential_field(ui, "API Key", &mut self.api_key);
+                credential_field(ui, "API Secret", &mut self.api_secret);
+                let filled = !self.api_key.trim().is_empty() && !self.api_secret.trim().is_empty();
+                if ui
+                    .add_enabled(filled, primary_button("Hubungkan", ACCENT))
+                    .clicked()
+                {
+                    let key = self.api_key.trim().to_owned();
+                    let secret = self.api_secret.trim().to_owned();
+                    self.api_key.zeroize();
+                    self.api_secret.zeroize();
+                    if self.send(Command::Connect {
+                        version: self.api_version,
+                        key,
+                        secret,
+                    }) {
+                        self.connection = Connection::Connecting;
+                    }
+                }
+            });
+        });
+
+        if self.connection != Connection::Online {
+            return;
+        }
+
+        ui.add_space(10.0);
+        if ui.available_width() >= 925.0 {
+            let balance_width = (ui.available_width() * 0.32).min(380.0);
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(balance_width, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| self.balance_list(ui),
+                );
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| self.order_list(ui),
+                );
+            });
+        } else {
+            self.order_list(ui);
+            ui.add_space(10.0);
+            self.balance_list(ui);
+        }
+    }
+
+    fn balance_list(&self, ui: &mut egui::Ui) {
+        surface().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("Saldo").size(19.0).strong());
+            if self.balances.is_empty() {
+                ui.label(quiet("Belum ada saldo yang ditampilkan."));
+                return;
+            }
+            egui::ScrollArea::horizontal()
+                .id_salt("balances_horizontal")
+                .show(ui, |ui| {
+                    egui::Grid::new("balance_grid")
+                        .striped(true)
+                        .spacing(egui::vec2(15.0, 8.0))
+                        .show(ui, |ui| {
+                            for title in ["Aset", "Tersedia", "Tertahan"] {
+                                ui.label(quiet(title));
+                            }
+                            ui.end_row();
+                            for balance in &self.balances {
+                                ui.label(RichText::new(balance.asset.to_uppercase()).strong());
+                                ui.label(figures(&balance.available, TEXT));
+                                ui.label(figures(&balance.hold, MUTED));
+                                ui.end_row();
+                            }
+                        });
+                });
+        });
+    }
+
+    fn order_list(&mut self, ui: &mut egui::Ui) {
+        let active_pair = self.pair_symbol(&self.selected);
+        surface().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Pesanan terbuka").size(19.0).strong());
+                if !active_pair.is_empty() {
+                    ui.label(RichText::new(&active_pair).color(ACCENT));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button("Pilih pair").clicked() {
+                        self.tab = Tab::Markets;
+                    }
+                });
+            });
+            let message = if self.selected.is_empty() {
+                Some("Pilih pair di tab Terminal untuk melihat pesanan.")
+            } else if self.orders_pair != self.selected {
+                Some("Memuat pesanan untuk pair ini…")
+            } else if self.orders.is_empty() {
+                Some(if self.orders_current {
+                    "Tidak ada pesanan terbuka pada pair ini."
+                } else {
+                    "Daftar pesanan belum dapat dimuat. Pilih Perbarui akun untuk mencoba lagi."
+                })
+            } else {
+                None
+            };
+            if let Some(message) = message {
+                ui.label(quiet(message));
+                return;
+            }
+
+            if !self.orders_current {
+                ui.label(
+                    RichText::new(
+                        "Menampilkan data terakhir. Perbarui akun sebelum membatalkan pesanan.",
+                    )
+                    .color(AMBER),
+                );
+            }
+
+            egui::ScrollArea::horizontal()
+                .id_salt("orders_horizontal")
+                .show(ui, |ui| {
+                    egui::Grid::new("orders_grid")
+                        .striped(true)
+                        .spacing(egui::vec2(12.0, 8.0))
+                        .show(ui, |ui| {
+                            for title in ["ID", "Sisi", "Jenis", "Harga", "Jumlah"] {
+                                ui.label(quiet(title));
+                            }
+                            ui.label("");
+                            ui.end_row();
+                            for order in &self.orders {
+                                let (side, color) = order_side_label(&order.side);
+                                ui.label(figures(&order.id, MUTED));
+                                ui.label(RichText::new(side).color(color));
+                                ui.label(quiet(&order.kind));
+                                ui.label(figures(&order.price, TEXT));
+                                ui.label(figures(&order.amount, TEXT));
+                                if ui
+                                    .add_enabled(
+                                        self.pending.is_none() && self.orders_current,
+                                        egui::Button::new("Batalkan"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.review = Some(Review::Cancel {
+                                        order: order.clone(),
+                                        symbol: active_pair.clone(),
+                                    });
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
+        });
+    }
+
+    fn review_dialog(&mut self, context: &egui::Context) {
+        let Some(review) = self.review.take() else {
+            return;
+        };
+        let order_is_current = match &review {
+            Review::Submit { order, .. } => self.selected == order.pair,
+            Review::Cancel { order, .. } => {
+                self.orders_current
+                    && self
+                        .orders
+                        .iter()
+                        .any(|listed| listed.pair == order.pair && listed.id == order.id)
+            }
+        };
+        let mut confirmed = false;
+        let mut cancelled = false;
+        let modal = egui::Modal::new(egui::Id::new("confirm_real_trade")).show(context, |ui| {
+            ui.set_width(360.0);
+            let (action, color) = match &review {
+                Review::Submit {
+                    order,
+                    symbol,
+                    base,
+                    quote,
+                    total,
+                } => {
+                    let (side, color) = side_label(order.side);
+                    ui.heading("Tinjau pesanan limit");
+                    ui.label(quiet("Pesanan akan dikirim ke akun Indodax Anda."));
+                    ui.add_space(5.0);
+                    review_row(ui, "Pair", symbol);
+                    review_row(ui, "Sisi", side);
+                    review_row(ui, "Harga", &format!("{} {quote} / {base}", order.price));
+                    review_row(ui, "Jumlah", &format!("{} {base}", order.amount));
+                    review_row(ui, "Perkiraan total sebelum biaya", total);
+                    ("Kirim pesanan", color)
+                }
+                Review::Cancel { order, symbol } => {
+                    ui.heading("Batalkan pesanan terbuka");
+                    ui.label(quiet("Permintaan pembatalan akan dikirim ke Indodax."));
+                    ui.add_space(5.0);
+                    review_row(ui, "Pair", symbol);
+                    review_row(ui, "ID pesanan", &order.id);
+                    review_row(ui, "Sisi", order_side_label(&order.side).0);
+                    ("Ya, batalkan pesanan", RED)
+                }
+            };
+            if !order_is_current {
+                ui.label(
+                    RichText::new("Data telah berubah. Kembali dan periksa kembali pesanan.")
+                        .color(AMBER),
+                );
+            }
+            ui.add_space(10.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                confirmed = ui
+                    .add_enabled(
+                        self.connection == Connection::Online
+                            && self.pending.is_none()
+                            && order_is_current,
+                        primary_button(action, color),
+                    )
+                    .clicked();
+                cancelled = ui.button("Kembali").clicked();
+            });
+        });
+
+        if confirmed {
+            let (command, pending) = match review {
+                Review::Submit { order, .. } => (Command::Submit(order), PendingAction::Submit),
+                Review::Cancel { order, .. } => (Command::Cancel(order), PendingAction::Cancel),
+            };
+            if self.send(command) {
+                self.pending = Some(pending);
+            }
+        } else if !cancelled && !modal.should_close() {
+            self.review = Some(review);
+        }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.api_key.zeroize();
+        self.api_secret.zeroize();
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        self.receive(context);
+        self.header(context);
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(BACKGROUND)
+                    .inner_margin(Margin::symmetric(16, 12)),
+            )
+            .show(context, |ui| {
+                self.notice_bar(ui);
+                match self.tab {
+                    Tab::Markets | Tab::News => self.workspace_screen(ui),
+                    Tab::Scan | Tab::Account => {
+                        egui::ScrollArea::vertical()
+                            .id_salt(match self.tab {
+                                Tab::Scan => "scan_content",
+                                _ => "account_content",
+                            })
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| match self.tab {
+                                Tab::Scan => self.scanner_screen(ui),
+                                Tab::Account => self.account_screen(ui),
+                                Tab::Markets | Tab::News => {}
+                            });
+                    }
+                }
+            });
+        self.review_dialog(context);
+    }
+}
+
+fn install_theme(context: &egui::Context) {
+    let mut style = (*context.style()).clone();
+    style.spacing.item_spacing = egui::vec2(10.0, 7.0);
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    style.spacing.interact_size.y = 27.0;
+    style.visuals = egui::Visuals::dark();
+    style.visuals.override_text_color = Some(TEXT);
+    style.visuals.panel_fill = BACKGROUND;
+    style.visuals.window_fill = SURFACE;
+    style.visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
+    style.visuals.faint_bg_color = SURFACE_ALT;
+    style.visuals.extreme_bg_color = BACKGROUND;
+    style.visuals.hyperlink_color = ACCENT;
+    style.visuals.selection.bg_fill = ACCENT.gamma_multiply(0.24);
+    style.visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
+    style.visuals.widgets.inactive.weak_bg_fill = SURFACE_ALT;
+    style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(36, 57, 79);
+    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER);
+    style.text_styles.insert(
+        egui::TextStyle::Body,
+        egui::FontId::new(14.0, FontFamily::Proportional),
+    );
+    context.set_style(style);
+}
+
+fn surface() -> Frame {
+    Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .corner_radius(12)
+        .inner_margin(Margin::same(13))
+}
+
+fn quiet(text: impl Into<String>) -> RichText {
+    RichText::new(text).color(MUTED)
+}
+
+fn figures(text: impl Into<String>, color: Color32) -> RichText {
+    RichText::new(text).monospace().color(color)
+}
+
+fn primary_button(label: &str, color: Color32) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(label).strong().color(BACKGROUND))
+        .fill(color)
+        .stroke(Stroke::NONE)
+}
+
+fn symbol(pair: &PairView) -> String {
+    format!("{}/{}", pair.base.to_uppercase(), pair.quote.to_uppercase())
+}
+
+fn normalize_search(input: &str) -> String {
+    input
+        .chars()
+        .filter(|character| character.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn optional_number(value: Option<f64>) -> String {
+    value.map_or_else(|| "—".into(), number)
+}
+
+fn number(value: f64) -> String {
+    let decimal_places = match value.abs() {
+        magnitude if magnitude >= 1000.0 => 2,
+        magnitude if magnitude >= 1.0 => 4,
+        _ => 10,
+    };
+    number_at(value, decimal_places)
+}
+
+fn number_at(value: f64, decimal_places: usize) -> String {
+    if !value.is_finite() {
+        return "—".into();
+    }
+    let display = format!("{value:.decimal_places$}");
+    let (integer, fraction) = display.split_once('.').unwrap_or((&display, ""));
+    let (sign, digits) = integer
+        .strip_prefix('-')
+        .map_or(("", integer), |digits| ("-", digits));
+    let mut formatted = String::from(sign);
+    for (index, digit) in digits.bytes().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            formatted.push('.');
+        }
+        formatted.push(char::from(digit));
+    }
+    let fraction = fraction.trim_end_matches('0');
+    if !fraction.is_empty() {
+        formatted.push(',');
+        formatted.push_str(fraction);
+    }
+    formatted
+}
+
+fn change_label(change: Option<f64>) -> String {
+    match change.filter(|value| value.is_finite()) {
+        Some(change) => {
+            let prefix = if change > 0.0 { "+" } else { "" };
+            format!("{prefix}{}%", number_at(change, 2))
+        }
+        None => "—".into(),
+    }
+}
+
+fn change_color(change: Option<f64>) -> Color32 {
+    match change {
+        Some(change) if change > 0.0 => GREEN,
+        Some(change) if change < 0.0 => RED,
+        _ => MUTED,
+    }
+}
+
+fn metric(ui: &mut egui::Ui, label: &str, value: String, color: Color32) {
+    ui.label(quiet(label).size(12.0));
+    ui.label(figures(value, color).strong().size(16.0));
+}
+
+fn book_side(
+    ui: &mut egui::Ui,
+    title: &str,
+    rows: &[(f64, f64)],
+    color: Color32,
+    base: &str,
+    quote: &str,
+    maximum: f64,
+) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).strong().color(color));
+        ui.label(quiet(format!("Harga ({quote})")).size(12.0));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(quiet(format!("Jumlah ({base})")).size(12.0));
+        });
+    });
+    if rows.is_empty() {
+        ui.label(quiet("Antrean kosong."));
+        return;
+    }
+    for (price, size) in rows.iter().take(6) {
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 19.0), Sense::hover());
+        let width = if maximum > 0.0 {
+            rect.width() * (size / maximum).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        if width > 0.0 {
+            let bar = egui::Rect::from_min_max(
+                egui::pos2(rect.right() - width, rect.top()),
+                rect.right_bottom(),
+            );
+            ui.painter().rect_filled(bar, 3, color.gamma_multiply(0.13));
+        }
+        ui.painter().text(
+            rect.left_center() + egui::vec2(6.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            number(*price),
+            egui::FontId::monospace(12.0),
+            color,
+        );
+        ui.painter().text(
+            rect.right_center() - egui::vec2(6.0, 0.0),
+            egui::Align2::RIGHT_CENTER,
+            number(*size),
+            egui::FontId::monospace(12.0),
+            TEXT,
+        );
+    }
+}
+
+fn api_label(version: ApiVersion) -> &'static str {
+    match version {
+        ApiVersion::V1 => "API lama (TAPI)",
+        ApiVersion::V2 => "Trade API 2.0",
+    }
+}
+
+fn side_label(side: Side) -> (&'static str, Color32) {
+    match side {
+        Side::Buy => ("Beli", GREEN),
+        Side::Sell => ("Jual", RED),
+    }
+}
+
+fn order_side_label(side: &str) -> (&str, Color32) {
+    if side.eq_ignore_ascii_case("buy") {
+        side_label(Side::Buy)
+    } else if side.eq_ignore_ascii_case("sell") {
+        side_label(Side::Sell)
+    } else {
+        (side, MUTED)
+    }
+}
+
+fn review_row(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.label(quiet(label));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(RichText::new(value).strong());
+        });
+    });
+}
+
+fn credential_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
+    ui.label(label);
+    let mut output = egui::TextEdit::singleline(value)
+        .password(true)
+        .desired_width(325.0)
+        .show(ui);
+    output.state.clear_undoer();
+}
+
+fn selector(label: &str, selected: bool) -> egui::Button<'_> {
+    let text = RichText::new(label).color(if selected { ACCENT } else { MUTED });
+    let button = egui::Button::new(text).stroke(Stroke::NONE);
+    if selected {
+        button.fill(ACCENT.gamma_multiply(0.13))
+    } else {
+        button.fill(Color32::TRANSPARENT)
+    }
+}
+
+fn with_unit(value: Option<f64>, unit: &str) -> String {
+    value.map_or_else(|| "—".into(), |value| format!("{} {unit}", number(value)))
+}
+
+fn chart_message(ui: &mut egui::Ui, message: &str, loading: bool) {
+    Frame::new()
+        .fill(CHART_SURFACE)
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .corner_radius(9)
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 300.0),
+                Layout::centered_and_justified(egui::Direction::TopDown),
+                |ui| {
+                    if loading {
+                        ui.vertical_centered(|ui| {
+                            ui.spinner();
+                            ui.label(quiet(message));
+                        });
+                    } else {
+                        ui.label(quiet(message));
+                    }
+                },
+            );
+        });
+}
+
+fn candle_chart(ui: &mut egui::Ui, candles: &[CandleView], quote: &str, base: &str) {
+    let (area, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 329.0), Sense::hover());
+    let painter = ui.painter().with_clip_rect(area);
+    painter.rect_filled(area, 9, CHART_SURFACE);
+    painter.rect_stroke(
+        area,
+        9,
+        Stroke::new(1.0_f32, BORDER),
+        egui::StrokeKind::Inside,
+    );
+
+    let prices = egui::Rect::from_min_max(
+        area.left_top() + egui::vec2(10.0, 32.0),
+        area.right_bottom() - egui::vec2(76.0, 79.0),
+    );
+    let volumes = egui::Rect::from_min_max(
+        egui::pos2(prices.left(), prices.bottom() + 9.0),
+        egui::pos2(prices.right(), area.bottom() - 29.0),
+    );
+    let low = candles
+        .iter()
+        .map(|candle| candle.low)
+        .fold(f64::INFINITY, f64::min);
+    let high = candles
+        .iter()
+        .map(|candle| candle.high)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let max_volume = candles
+        .iter()
+        .map(|candle| candle.volume)
+        .fold(0.0, f64::max);
+    let padding = ((high - low) * 0.055)
+        .max(high.abs() * 0.000_01)
+        .max(f64::MIN_POSITIVE);
+    let padded_high = high + padding;
+    let span = padded_high - (low - padding);
+    let price_y =
+        |value: f64| prices.top() + ((padded_high - value) / span) as f32 * prices.height();
+    let step = prices.width() / candles.len() as f32;
+    let candle_x = |index: usize| prices.left() + (index as f32 + 0.5) * step;
+
+    let grid = Stroke::new(1.0_f32, BORDER.gamma_multiply(0.7));
+    let small_font = egui::FontId::monospace(10.0);
+    for row in 0..=4 {
+        let fraction = row as f32 / 4.0;
+        let y = prices.top() + prices.height() * fraction;
+        painter.hline(prices.x_range(), y, grid);
+        painter.text(
+            egui::pos2(prices.right() + 7.0, y),
+            egui::Align2::LEFT_CENTER,
+            chart_number(padded_high - span * f64::from(fraction)),
+            small_font.clone(),
+            MUTED,
+        );
+    }
+
+    let total_time = candles
+        .last()
+        .map_or(0, |last| last.time.saturating_sub(candles[0].time));
+    let axis_ticks = [
+        0,
+        candles.len() / 3,
+        (candles.len() - 1) * 2 / 3,
+        candles.len() - 1,
+    ];
+    for (tick, index) in axis_ticks.into_iter().enumerate() {
+        if tick > 0 && index <= axis_ticks[tick - 1] {
+            continue;
+        }
+        let x = candle_x(index);
+        painter.vline(x, prices.top()..=volumes.bottom(), grid);
+        let time_format = if total_time > 20 * 3_600 {
+            "%d/%m"
+        } else {
+            "%H:%M"
+        };
+        let time_label = wib_time(candles[index].time, time_format);
+        painter.text(
+            egui::pos2(x, area.bottom() - 11.0),
+            if tick == 0 {
+                egui::Align2::LEFT_CENTER
+            } else if tick == 3 {
+                egui::Align2::RIGHT_CENTER
+            } else {
+                egui::Align2::CENTER_CENTER
+            },
+            time_label,
+            small_font.clone(),
+            MUTED,
+        );
+    }
+    painter.hline(volumes.x_range(), volumes.bottom(), grid);
+
+    let half_body = (step * 0.29).clamp(0.45, 5.5);
+    for (index, candle) in candles.iter().enumerate() {
+        let x = candle_x(index);
+        let color = if candle.close >= candle.open {
+            GREEN
+        } else {
+            RED
+        };
+        let open = price_y(candle.open);
+        let close = price_y(candle.close);
+        let top = open.min(close);
+        let bottom = open.max(close).max(top + 1.0);
+        painter.vline(
+            x,
+            price_y(candle.high)..=price_y(candle.low),
+            Stroke::new(1.0_f32, color),
+        );
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(x - half_body, top),
+                egui::pos2(x + half_body, bottom),
+            ),
+            0,
+            color,
+        );
+        if max_volume > 0.0 {
+            let volume_height = (candle.volume / max_volume) as f32 * volumes.height();
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(x - half_body, volumes.bottom() - volume_height),
+                    egui::pos2(x + half_body, volumes.bottom()),
+                ),
+                0,
+                color.gamma_multiply(0.47),
+            );
+        }
+    }
+
+    let latest = &candles[candles.len() - 1];
+    let latest_y = price_y(latest.close);
+    painter.hline(
+        prices.x_range(),
+        latest_y,
+        Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.32)),
+    );
+    let marker = egui::Rect::from_center_size(
+        egui::pos2(prices.right() + 37.5, latest_y),
+        egui::vec2(67.0, 17.0),
+    );
+    painter.rect_filled(marker, 3, ACCENT);
+    painter.text(
+        marker.center(),
+        egui::Align2::CENTER_CENTER,
+        chart_number(latest.close),
+        small_font.clone(),
+        BACKGROUND,
+    );
+    let hover = response
+        .hover_pos()
+        .filter(|point| {
+            prices.x_range().contains(point.x)
+                && point.y >= prices.top()
+                && point.y <= volumes.bottom()
+        })
+        .map(|point| {
+            let index = (((point.x - prices.left()) / step) as usize).min(candles.len() - 1);
+            (point, index)
+        });
+    let focused = hover.map_or(latest, |(_, index)| &candles[index]);
+    painter.text(
+        area.left_top() + egui::vec2(10.0, 14.0),
+        egui::Align2::LEFT_CENTER,
+        format!(
+            "O {}    H {}    L {}    C {}",
+            chart_number(focused.open),
+            chart_number(focused.high),
+            chart_number(focused.low),
+            chart_number(focused.close),
+        ),
+        small_font,
+        TEXT,
+    );
+
+    if let Some((point, index)) = hover {
+        let cross = Stroke::new(1.0_f32, MUTED.gamma_multiply(0.6));
+        painter.vline(candle_x(index), prices.top()..=volumes.bottom(), cross);
+        if point.y <= prices.bottom() {
+            painter.hline(prices.x_range(), point.y, cross);
+        }
+        response.on_hover_ui(|ui| {
+            ui.label(RichText::new(wib_time(focused.time, "%d/%m/%Y  %H:%M WIB")).strong());
+            egui::Grid::new("candle_hover_values").show(ui, |ui| {
+                for (label, value, unit) in [
+                    ("Buka", focused.open, quote),
+                    ("Tertinggi", focused.high, quote),
+                    ("Terendah", focused.low, quote),
+                    ("Tutup", focused.close, quote),
+                    ("Volume", focused.volume, base),
+                ] {
+                    ui.label(quiet(label));
+                    ui.label(figures(format!("{} {unit}", number(value)), TEXT));
+                    ui.end_row();
+                }
+            });
+        });
+    }
+}
+
+fn chart_number(value: f64) -> String {
+    if value.abs() >= 1_000_000_000.0 {
+        format!("{} M", number_at(value / 1_000_000_000.0, 4))
+    } else if value.abs() >= 1_000_000.0 {
+        format!("{} jt", number_at(value / 1_000_000.0, 4))
+    } else if value.abs() >= 10_000.0 {
+        format!("{} rb", number_at(value / 1_000.0, 3))
+    } else {
+        number(value)
+    }
+}
+
+fn wib_time(timestamp: u64, format: &str) -> String {
+    i64::try_from(timestamp)
+        .ok()
+        .and_then(|seconds| seconds.checked_add(7 * 3_600))
+        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+        .map_or_else(|| "—".into(), |time| time.format(format).to_string())
+}
+
+fn news_card(ui: &mut egui::Ui, story: &NewsView) {
+    surface().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(&story.source)
+                    .color(ACCENT)
+                    .strong()
+                    .size(12.0),
+            );
+            if let Some(time) = &story.published_at {
+                ui.label(quiet(time).size(12.0));
+            }
+        });
+
+        let title = RichText::new(&story.title).size(17.0).strong();
+        if story.url.starts_with("https://") || story.url.starts_with("http://") {
+            ui.hyperlink_to(title, &story.url);
+        } else {
+            ui.label(title);
+        }
+    });
+}
+
+fn favorite_button(ui: &mut egui::Ui, marked: bool, pair: &str) -> egui::Response {
+    let (_, response) = ui.allocate_exact_size(egui::vec2(29.0, 29.0), Sense::click());
+    paint_favorite_control(ui, response, marked, pair, 8.0)
+}
+
+fn paint_favorite_control(
+    ui: &egui::Ui,
+    response: egui::Response,
+    marked: bool,
+    pair: &str,
+    radius: f32,
+) -> egui::Response {
+    let action = if marked {
+        format!("Hapus {pair} dari favorit")
+    } else {
+        format!("Tambahkan {pair} ke favorit")
+    };
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Checkbox,
+            ui.is_enabled(),
+            marked,
+            format!("Favorit {pair}"),
+        )
+    });
+
+    let painter = ui.painter();
+    let center = response.rect.center();
+    if response.hovered() {
+        painter.circle_filled(center, 12.0, SURFACE_ALT);
+    }
+    if response.has_focus() {
+        painter.circle_stroke(center, 11.5, Stroke::new(1.0_f32, ACCENT));
+    }
+
+    let color = if marked || response.hovered() {
+        AMBER
+    } else {
+        MUTED
+    };
+    let points: Vec<_> = (0..10)
+        .map(|index| {
+            let angle = std::f32::consts::TAU * index as f32 / 10.0;
+            let arm = if index % 2 == 0 {
+                radius
+            } else {
+                radius * 0.46
+            };
+            center + egui::vec2(angle.sin(), -angle.cos()) * arm
+        })
+        .collect();
+    if marked {
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(center, color);
+        for point in &points {
+            mesh.colored_vertex(*point, color);
+        }
+        for index in 0..10 {
+            mesh.add_triangle(0, index + 1, (index + 1) % 10 + 1);
+        }
+        painter.add(egui::Shape::mesh(mesh));
+    }
+    painter.add(egui::Shape::closed_line(
+        points,
+        Stroke::new(1.1_f32, color),
+    ));
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(action)
+}
