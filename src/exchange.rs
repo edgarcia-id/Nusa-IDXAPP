@@ -293,7 +293,7 @@ impl fmt::Display for ApiError {
 impl std::error::Error for ApiError {}
 
 pub type ApiResult<T> = Result<T, ApiError>;
-pub type Depth = (Vec<(f64, f64)>, Vec<(f64, f64)>);
+pub type Depth = (Vec<(Decimal, Decimal)>, Vec<(Decimal, Decimal)>);
 
 #[derive(Clone)]
 pub struct Indodax {
@@ -845,18 +845,17 @@ fn aggregate_candles(candles: Vec<Candle>, bucket_seconds: u64) -> Vec<Candle> {
     result
 }
 
-fn parse_depth(value: &Value) -> ApiResult<Vec<(f64, f64)>> {
+fn parse_depth(value: &Value) -> ApiResult<Vec<(Decimal, Decimal)>> {
     let levels = value
         .as_array()
         .ok_or_else(|| ApiError::new("Format buku order Indodax tidak dikenal."))?;
     levels
         .iter()
         .map(|level| {
-            let price = required_decimal(&level[0], "harga buku order")?.to_f64();
-            let quantity = required_decimal(&level[1], "jumlah buku order")?.to_f64();
-            price
-                .zip(quantity)
-                .ok_or_else(|| ApiError::new("Angka buku order Indodax tidak terbaca."))
+            Ok((
+                required_decimal(&level[0], "harga buku order")?,
+                required_decimal(&level[1], "jumlah buku order")?,
+            ))
         })
         .collect()
 }
@@ -1301,6 +1300,22 @@ mod tests {
                 println!("{id} {}: {} candles", range.label(), candles.len());
             }
         }
+    }
+    #[test]
+    fn order_book_preserves_decimal_prices_and_quantities() {
+        let response: Value = serde_json::from_str(
+            r#"[["61394.18291701","0.00051801"],[0.00000001,100000000.00000001]]"#,
+        )
+        .unwrap();
+        let levels = parse_depth(&response).unwrap();
+        let exact = |value| Decimal::from_str_exact(value).unwrap();
+        assert_eq!(
+            levels,
+            [
+                (exact("61394.18291701"), exact("0.00051801")),
+                (exact("0.00000001"), exact("100000000.00000001")),
+            ]
+        );
     }
     #[test]
     fn large_trade_ids_keep_all_digits() {

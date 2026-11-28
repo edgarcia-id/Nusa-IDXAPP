@@ -17,7 +17,7 @@
 
 ## Instalasi Windows
 
-Untuk menjalankan Nusa IDXAPP v0.2.1 dari GitHub, ikuti [langkah build Windows x64](#membangun-dari-kode-sumber), lalu buka `target\release\nusa-idxapp.exe`. Executable dapat dibuka langsung dari File Explorer. Gunakan koneksi internet untuk memuat data pasar dan berita.
+Untuk menjalankan Nusa IDXAPP v0.2.2 dari GitHub, ikuti [langkah build Windows x64](#membangun-dari-kode-sumber), lalu buka `target\release\nusa-idxapp.exe`. Executable dapat dibuka langsung dari File Explorer. Gunakan koneksi internet untuk memuat data pasar dan berita.
 
 Paket siap pakai, jika tersedia, dapat diunduh dari bagian **Assets** pada halaman [GitHub Releases](https://github.com/edgarcia-id/Nusa-IDXAPP/releases).
 
@@ -25,7 +25,7 @@ Paket siap pakai, jika tersedia, dapat diunduh dari bagian **Assets** pada halam
 
 | Tampilan | Yang dapat Anda lakukan |
 | --- | --- |
-| **Terminal** | Cari aset berdasarkan nama atau simbol, pilih pair, lalu saring pasar berdasarkan IDR atau USDT. Lihat harga terakhir, perubahan, volume, harga tertinggi dan terendah 24 jam, serta selisih harga beli dan jual terbaik (spread). Buka **Order book** untuk memeriksa antrean beli dan jual. |
+| **Terminal** | Cari aset berdasarkan nama atau simbol, pilih pair, lalu saring pasar berdasarkan IDR atau USDT. Lihat harga terakhir, perubahan, volume, harga tertinggi dan terendah 24 jam, serta selisih harga beli dan jual terbaik (spread). Buka **Order book** untuk melihat harga, jumlah aset, dan total rupiah pada setiap level beli dan jual. |
 | **Grafik harga** di Terminal | Pilih rentang 1 jam, 4 jam, 1 hari, atau 7 hari. Arahkan kursor ke sebuah candlestick untuk melihat harga buka, tertinggi, terendah, dan tutup (OHLC), serta volume dalam satuan aset. |
 | **Favorit** di Terminal dan Berita | Klik bintang di samping pair, lalu aktifkan filter **Favorit**. Penandaan berlaku per pair. Anda dapat menyimpan BTC/IDR dan BTC/USDT secara terpisah. |
 | **Pemindai volume** | Lihat pair dengan lonjakan nilai transaksi, rasio terhadap acuan, jumlah transaksi, perubahan harga, dan waktu akhir jendela. Klik pair hasil pemindaian untuk membukanya di Terminal. |
@@ -55,6 +55,10 @@ Ya. Daftar pasar, candlestick, buku order, favorit, pemindai volume, dan berita 
 ### Seberapa sering buku order Indodax diperbarui?
 
 Nusa IDXAPP mengambil buku order pair terpilih melalui REST sekitar setiap 7 detik. Panel **Order book** menampilkan waktu pengambilan terakhir dalam WIB. [Dokumentasi buku order Indodax](https://github.com/btcid/indodax-official-api-docs/blob/master/INDODAX-TradeAPI-2-Public.md#order-book)
+
+### Bagaimana total rupiah di order book dihitung?
+
+Total tiap baris adalah harga dikali jumlah aset pada level harga tersebut, dibulatkan ke rupiah terdekat. Untuk pair USDT, total rupiah adalah estimasi berdasarkan harga terakhir USDT/IDR dari Indodax. Jika harga konversi belum tersedia, kolom total menampilkan tanda pisah (`—`).
 
 ### Pair apa saja yang bisa diperdagangkan?
 

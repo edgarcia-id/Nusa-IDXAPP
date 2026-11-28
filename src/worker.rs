@@ -29,6 +29,7 @@ pub struct PairView {
     pub id: String,
     pub base: String,
     pub quote: String,
+    pub quote_to_idr: Option<Decimal>,
     pub name: String,
     pub last: Option<f64>,
     pub change: Option<f64>,
@@ -43,8 +44,8 @@ pub struct PairView {
 
 pub struct MarketView {
     pub id: String,
-    pub bids: Vec<(f64, f64)>,
-    pub asks: Vec<(f64, f64)>,
+    pub bids: Vec<(Decimal, Decimal)>,
+    pub asks: Vec<(Decimal, Decimal)>,
     pub updated_at: u64,
 }
 
@@ -350,6 +351,24 @@ fn number(value: Option<Decimal>) -> Option<f64> {
     value.and_then(|value| value.to_f64())
 }
 
+fn quote_to_idr(quote: &str, tickers: &HashMap<String, Ticker>) -> Option<Decimal> {
+    if quote.eq_ignore_ascii_case("idr") {
+        return Some(Decimal::ONE);
+    }
+    tickers
+        .get(&format!("{}_idr", quote.to_ascii_lowercase()))
+        .and_then(|ticker| ticker.last)
+        .filter(|rate| *rate > Decimal::ZERO)
+}
+
+pub fn order_book_total_idr(
+    price: Decimal,
+    quantity: Decimal,
+    quote_to_idr: Option<Decimal>,
+) -> Option<Decimal> {
+    price.checked_mul(quantity)?.checked_mul(quote_to_idr?)
+}
+
 fn view_pair(pair: &Pair, tickers: &HashMap<String, Ticker>) -> PairView {
     let ticker = tickers.get(&pair.ticker_id);
     let last = ticker.and_then(|ticker| number(ticker.last));
@@ -361,6 +380,7 @@ fn view_pair(pair: &Pair, tickers: &HashMap<String, Ticker>) -> PairView {
         id: pair.id.clone(),
         base: pair.traded_currency_unit.to_uppercase(),
         quote: pair.base_currency.to_uppercase(),
+        quote_to_idr: quote_to_idr(&pair.base_currency, tickers),
         name: if pair.asset_name.is_empty() {
             pair.description.clone()
         } else {
@@ -1101,6 +1121,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn book_total_uses_the_level_price_and_quantity_in_rupiah() {
+        let price = Decimal::from(1_097_492_000);
+        let quantity = Decimal::new(72_264_291, 8);
+        assert_eq!(
+            order_book_total_idr(price, quantity, Some(Decimal::ONE)),
+            Some(Decimal::new(79_309_481_258_172, 5))
+        );
+    }
+
+    #[test]
+    fn usdt_book_total_requires_a_valid_conversion_rate() {
+        let price = Decimal::new(10_125, 3);
+        let quantity = Decimal::new(25, 1);
+        let mut tickers = HashMap::new();
+        assert_eq!(quote_to_idr("IDR", &tickers), Some(Decimal::ONE));
+        assert_eq!(
+            order_book_total_idr(price, quantity, quote_to_idr("USDT", &tickers)),
+            None
+        );
+        let usdt = Ticker {
+            last: Some(Decimal::from(16_000)),
+            volume_quote: None,
+            previous_24h: None,
+            high: None,
+            low: None,
+            name: String::new(),
+        };
+        tickers.insert("usdt_idr".into(), usdt);
+        assert_eq!(
+            order_book_total_idr(price, quantity, quote_to_idr("USDT", &tickers)),
+            Some(Decimal::from(405_000))
+        );
+        tickers.get_mut("usdt_idr").unwrap().last = Some(Decimal::ZERO);
+        assert_eq!(quote_to_idr("USDT", &tickers), None);
+    }
+
+    #[test]
     #[ignore = "requires read-only access to the live Indodax public API"]
     fn public_indodax_smoke() {
         let api = Indodax::new().unwrap();
@@ -1120,6 +1177,7 @@ mod tests {
             assert!(pair.is_active());
             let view = view_pair(pair, &tickers);
             assert!(view.last.is_some_and(|price| price > 0.0));
+            assert!(view.quote_to_idr.is_some_and(|rate| rate > Decimal::ZERO));
             assert!(view.volume.is_some_and(|volume| volume > 0.0));
             let trades = api.trades(pair).unwrap();
             assert!(!trades.is_empty());

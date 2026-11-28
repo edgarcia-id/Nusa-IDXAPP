@@ -1,12 +1,14 @@
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontFamily, Frame, Layout, Margin, RichText, Sense, Stroke,
 };
+use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::{Decimal, RoundingStrategy};
 use zeroize::Zeroize;
 
 use crate::favorites::Favorites;
 use crate::worker::{
     ApiVersion, BalanceView, CandleView, Command, Event, MarketView, NewsView, OrderDraft,
-    OrderView, PairView, ScanConfig, Side, SpikeView, Timeframe, Worker,
+    OrderView, PairView, ScanConfig, Side, SpikeView, Timeframe, Worker, order_book_total_idr,
 };
 
 const BACKGROUND: Color32 = Color32::from_rgb(8, 15, 25);
@@ -648,6 +650,7 @@ impl App {
         let volume = pair.volume;
         let high = pair.high;
         let low = pair.low;
+        let quote_to_idr = pair.quote_to_idr;
         let active = pair.active;
         let constraints = [
             ("Minimum pesanan", pair.min_notional.clone(), quote.clone()),
@@ -719,8 +722,9 @@ impl App {
                         (TradeRail::Order, "Transaksi"),
                         (TradeRail::Depth, "Order book"),
                     ] {
-                        if ui.add(selector(label, app.rail == rail)).clicked() {
+                        if ui.add(selector(label, app.rail == rail)).clicked() && app.rail != rail {
                             app.rail = rail;
+                            ui.ctx().request_repaint();
                         }
                     }
                 });
@@ -729,13 +733,16 @@ impl App {
                     TradeRail::Order => {
                         app.order_form(ui, &pair_symbol, &base, &quote, active, &constraints)
                     }
-                    TradeRail::Depth => app.order_book(ui, &base, &quote),
+                    TradeRail::Depth => app.order_book(ui, &base, &quote, quote_to_idr),
                 }
             });
         };
 
         if ui.available_width() >= 712.0 {
-            let trade_width = (ui.available_width() * 0.31).clamp(269.0, 326.0);
+            let trade_width = match self.rail {
+                TradeRail::Order => (ui.available_width() * 0.31).clamp(269.0, 326.0),
+                TradeRail::Depth => (ui.available_width() * 0.43).clamp(355.0, 425.0),
+            };
             let chart_width = ui.available_width() - trade_width - ui.spacing().item_spacing.x;
             ui.horizontal_top(|ui| {
                 ui.allocate_ui_with_layout(
@@ -813,11 +820,11 @@ impl App {
     }
 
     fn market_context(&self, ui: &mut egui::Ui, quote: &str, high: Option<f64>, low: Option<f64>) {
-        let spread = self
-            .book
-            .as_ref()
-            .and_then(|book| book.bids.first().zip(book.asks.first()))
-            .map(|(bid, ask)| ask.0 - bid.0);
+        let spread = self.book.as_ref().and_then(best_spread);
+        let spread_text = spread.map_or_else(
+            || "—".into(),
+            |value| format!("{} {quote}", decimal_number(value)),
+        );
         surface().show(ui, |ui| {
             ui.label(RichText::new("Ringkasan pasar").size(16.0).strong());
             ui.columns(3, |columns| {
@@ -833,7 +840,7 @@ impl App {
                     with_unit(low, quote),
                     TEXT,
                 );
-                metric(&mut columns[2], "Spread", with_unit(spread, quote), TEXT);
+                metric(&mut columns[2], "Spread", spread_text, TEXT);
             });
         });
     }
@@ -902,7 +909,13 @@ impl App {
         }
     }
 
-    fn order_book(&self, ui: &mut egui::Ui, base: &str, quote: &str) {
+    fn order_book(
+        &self,
+        ui: &mut egui::Ui,
+        base: &str,
+        quote: &str,
+        quote_to_idr: Option<Decimal>,
+    ) {
         let Some(book) = &self.book else {
             ui.label(quiet("Memuat antrean beli dan jual…"));
             return;
@@ -915,22 +928,61 @@ impl App {
             ))
             .size(12.0),
         );
+        let rupiah_caption = if quote == "IDR" {
+            "Total per level dibulatkan ke rupiah terdekat.".to_owned()
+        } else if let Some(rate) = quote_to_idr {
+            format!(
+                "Estimasi total per level memakai kurs Indodax Rp{} per {quote}, dibulatkan ke rupiah terdekat.",
+                decimal_number(rate),
+            )
+        } else {
+            format!("Kurs {quote}/IDR belum tersedia. Total per level ditampilkan sebagai —.")
+        };
+        ui.label(quiet(rupiah_caption).size(11.5));
 
-        let maximum = book
-            .asks
+        let asks = book_levels(&book.asks, quote_to_idr);
+        let bids = book_levels(&book.bids, quote_to_idr);
+        let maximum = asks
             .iter()
-            .take(6)
-            .chain(book.bids.iter().take(6))
-            .filter_map(|(_, size)| size.is_finite().then_some(*size))
-            .fold(0.0, f64::max);
+            .chain(&bids)
+            .map(|level| level.quantity)
+            .max()
+            .unwrap_or(Decimal::ZERO);
+        let headers = [
+            format!("Harga ({quote})"),
+            format!("Jumlah ({base})"),
+            "Total (Rp)".to_owned(),
+        ];
+        let available_width = ui.available_width();
+        let (table_width, column_ends) =
+            book_column_layout(ui, available_width, &headers, asks.iter().chain(&bids));
 
-        book_side(ui, "Jual", &book.asks, RED, base, quote, maximum);
-        if let Some((bid, ask)) = book.bids.first().zip(book.asks.first()) {
-            ui.add_space(3.0);
-            ui.label(quiet(format!("Selisih harga  {} {quote}", number(ask.0 - bid.0))).size(12.0));
-            ui.add_space(3.0);
-        }
-        book_side(ui, "Beli", &book.bids, GREEN, base, quote, maximum);
+        egui::ScrollArea::horizontal()
+            .id_salt(("order_book_levels", &book.id))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.set_min_width(table_width);
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(table_width, 20.0), Sense::hover());
+                for (header, x) in headers.iter().zip(column_ends) {
+                    ui.painter().text(
+                        egui::pos2(rect.left() + x, rect.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        header,
+                        egui::FontId::proportional(11.5),
+                        MUTED,
+                    );
+                }
+
+                book_side(ui, "Jual", &asks, RED, maximum, column_ends, &headers);
+                if let Some(spread) = best_spread(book) {
+                    ui.label(
+                        quiet(format!("Selisih harga  {} {quote}", decimal_number(spread)))
+                            .size(12.0),
+                    );
+                }
+                book_side(ui, "Beli", &bids, GREEN, maximum, column_ends, &headers);
+            });
     }
 
     fn order_form(
@@ -1583,8 +1635,15 @@ fn number_at(value: f64, decimal_places: usize) -> String {
     if !value.is_finite() {
         return "—".into();
     }
-    let display = format!("{value:.decimal_places$}");
-    let (integer, fraction) = display.split_once('.').unwrap_or((&display, ""));
+    grouped_decimal(&format!("{value:.decimal_places$}"))
+}
+
+fn decimal_number(value: Decimal) -> String {
+    grouped_decimal(&value.normalize().to_string())
+}
+
+fn grouped_decimal(display: &str) -> String {
+    let (integer, fraction) = display.split_once('.').unwrap_or((display, ""));
     let (sign, digits) = integer
         .strip_prefix('-')
         .map_or(("", integer), |digits| ("-", digits));
@@ -1626,34 +1685,85 @@ fn metric(ui: &mut egui::Ui, label: &str, value: String, color: Color32) {
     ui.label(figures(value, color).strong().size(16.0));
 }
 
+struct BookLevel {
+    quantity: Decimal,
+    cells: [String; 3],
+}
+
+fn best_spread(book: &MarketView) -> Option<Decimal> {
+    let (bid, ask) = book.bids.first().zip(book.asks.first())?;
+    ask.0.checked_sub(bid.0)
+}
+
+fn book_levels(rows: &[(Decimal, Decimal)], quote_to_idr: Option<Decimal>) -> Vec<BookLevel> {
+    rows.iter()
+        .take(6)
+        .map(|&(price, quantity)| {
+            let total = order_book_total_idr(price, quantity, quote_to_idr)
+                .map(|value| {
+                    value.round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero)
+                })
+                .map_or_else(|| "—".to_owned(), decimal_number);
+            BookLevel {
+                quantity,
+                cells: [decimal_number(price), decimal_number(quantity), total],
+            }
+        })
+        .collect()
+}
+
+fn book_column_layout<'a>(
+    ui: &egui::Ui,
+    available: f32,
+    headers: &[String; 3],
+    levels: impl Iterator<Item = &'a BookLevel>,
+) -> (f32, [f32; 3]) {
+    let painter = ui.painter();
+    let measure = |text: &str, font| painter.layout_no_wrap(text.to_owned(), font, TEXT).size().x;
+    let mut widths = headers
+        .each_ref()
+        .map(|title| measure(title, egui::FontId::proportional(11.5)));
+    for level in levels {
+        for (width, cell) in widths.iter_mut().zip(&level.cells) {
+            *width = width.max(measure(cell, egui::FontId::monospace(12.0)));
+        }
+    }
+
+    let padding = 7.0;
+    let gap = 13.0;
+    let minimum = widths.iter().sum::<f32>() + 2.0 * (padding + gap);
+    let table_width = minimum.max(available);
+    let extra_per_column = (table_width - minimum) / 3.0;
+    let first = padding + widths[0] + extra_per_column;
+    let second = first + gap + widths[1] + extra_per_column;
+    (table_width, [first, second, table_width - padding])
+}
+
 fn book_side(
     ui: &mut egui::Ui,
     title: &str,
-    rows: &[(f64, f64)],
+    levels: &[BookLevel],
     color: Color32,
-    base: &str,
-    quote: &str,
-    maximum: f64,
+    maximum: Decimal,
+    column_ends: [f32; 3],
+    headers: &[String; 3],
 ) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(title).strong().color(color));
-        ui.label(quiet(format!("Harga ({quote})")).size(12.0));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(quiet(format!("Jumlah ({base})")).size(12.0));
-        });
-    });
-    if rows.is_empty() {
+    ui.label(RichText::new(title).strong().color(color));
+    if levels.is_empty() {
         ui.label(quiet("Antrean kosong."));
         return;
     }
-    for (price, size) in rows.iter().take(6) {
-        let (rect, _) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), 19.0), Sense::hover());
-        let width = if maximum > 0.0 {
-            rect.width() * (size / maximum).clamp(0.0, 1.0) as f32
-        } else {
-            0.0
-        };
+
+    let row_width = column_ends[2] + 7.0;
+    for level in levels {
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(row_width, 19.0), Sense::hover());
+        let width = level
+            .quantity
+            .checked_div(maximum)
+            .and_then(|value| value.to_f32())
+            .unwrap_or_default()
+            .clamp(0.0, 1.0)
+            * rect.width();
         if width > 0.0 {
             let bar = egui::Rect::from_min_max(
                 egui::pos2(rect.right() - width, rect.top()),
@@ -1661,20 +1771,30 @@ fn book_side(
             );
             ui.painter().rect_filled(bar, 3, color.gamma_multiply(0.13));
         }
-        ui.painter().text(
-            rect.left_center() + egui::vec2(6.0, 0.0),
-            egui::Align2::LEFT_CENTER,
-            number(*price),
-            egui::FontId::monospace(12.0),
-            color,
-        );
-        ui.painter().text(
-            rect.right_center() - egui::vec2(6.0, 0.0),
-            egui::Align2::RIGHT_CENTER,
-            number(*size),
-            egui::FontId::monospace(12.0),
-            TEXT,
-        );
+        for (index, (cell, x)) in level.cells.iter().zip(column_ends).enumerate() {
+            ui.painter().text(
+                egui::pos2(rect.left() + x, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                cell,
+                egui::FontId::monospace(12.0),
+                if index == 0 { color } else { TEXT },
+            );
+        }
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Label,
+                ui.is_enabled(),
+                format!(
+                    "{title}, {} {}, {} {}, {} {}",
+                    headers[0],
+                    level.cells[0],
+                    headers[1],
+                    level.cells[1],
+                    headers[2],
+                    level.cells[2],
+                ),
+            )
+        });
     }
 }
 
