@@ -2,7 +2,7 @@
 
 # Nusa IDXAPP untuk trading Indodax di Windows
 
-**Nusa IDXAPP adalah terminal desktop sumber terbuka berbasis Rust untuk memantau pasar kripto dan mengelola perdagangan spot di Indodax.** Dalam satu aplikasi, Anda dapat membaca grafik candlestick, memantau buku order, menandai pair favorit, menemukan lonjakan volume, melihat berita aset, serta mengirim pesanan limit beli dan jual. Proyek independen ini memakai antarmuka berbahasa Indonesia dan mengikuti daftar pair IDR dan USDT dari Indodax.
+**Nusa IDXAPP adalah terminal desktop sumber terbuka berbasis Rust untuk memantau pasar kripto dan mengelola perdagangan spot di Indodax.** Lihat grafik candlestick, buku order, pair favorit, lonjakan volume, dan berita aset. Sambungkan akun untuk melihat riwayat pembelian, harga beli rata-rata, dan estimasi laba atau rugi posisi yang masih dipegang. Proyek independen ini memakai antarmuka berbahasa Indonesia dan mendukung pesanan limit pada pair IDR dan USDT yang tersedia di Indodax.
 
 ## Tampilan aplikasi
 
@@ -15,6 +15,7 @@ Terminal dengan grafik candlestick BTC/IDR dan buku order beli dan jual. Tampila
 - [Tampilan aplikasi](#tampilan-aplikasi)
 - [Instalasi Windows](#instalasi-windows)
 - [Cara menggunakan](#cara-menggunakan)
+  - [Riwayat pembelian, harga rata-rata, dan PnL](#riwayat-pembelian-harga-rata-rata-dan-pnl)
 - [Menghubungkan API Key Indodax](#menghubungkan-api-key-indodax)
 - [Pertanyaan umum](#pertanyaan-umum)
 - [Membangun dari kode sumber](#membangun-dari-kode-sumber)
@@ -24,7 +25,7 @@ Terminal dengan grafik candlestick BTC/IDR dan buku order beli dan jual. Tampila
 
 ## Instalasi Windows
 
-Untuk menjalankan Nusa IDXAPP v0.2.3 dari GitHub, ikuti [langkah build Windows x64](#membangun-dari-kode-sumber), lalu buka `target\release\nusa-idxapp.exe`. Executable dapat dibuka langsung dari File Explorer. Gunakan koneksi internet untuk memuat data pasar dan berita.
+Untuk menjalankan Nusa IDXAPP v0.3.0, ikuti [langkah build Windows x64](#membangun-dari-kode-sumber), lalu buka `target\release\nusa-idxapp.exe`. Executable dapat dibuka langsung dari File Explorer. Gunakan koneksi internet untuk memuat data pasar dan berita.
 
 Paket siap pakai, jika tersedia, dapat diunduh dari bagian **Assets** pada halaman [GitHub Releases](https://github.com/edgarcia-id/Nusa-IDXAPP/releases).
 
@@ -37,7 +38,17 @@ Paket siap pakai, jika tersedia, dapat diunduh dari bagian **Assets** pada halam
 | **Favorit** di Terminal dan Berita | Klik bintang di samping pair, lalu aktifkan filter **Favorit**. Penandaan berlaku per pair. Anda dapat menyimpan BTC/IDR dan BTC/USDT secara terpisah. |
 | **Pemindai volume** | Lihat pair dengan lonjakan nilai transaksi, rasio terhadap acuan, jumlah transaksi, perubahan harga, dan waktu akhir jendela. Klik pair hasil pemindaian untuk membukanya di Terminal. |
 | **Berita** | Pilih pair untuk melihat judul terkait aset utamanya. Nama penerbit dan tanggal terbit ditampilkan jika tersedia. Klik judul untuk membuka artikel di browser, atau pilih **Perbarui berita** untuk mengambil hasil baru. |
-| **Akun & pesanan** | Hubungkan akun untuk melihat saldo tersedia, saldo tertahan, dan pesanan terbuka pada pair terpilih. Gunakan **Batalkan** untuk meninjau pembatalan dan mengirim permintaan ke Indodax. |
+| **Akun & pesanan** | Klik aset di daftar saldo untuk melihat riwayat pembelian, harga rata-rata, dan PnL belum terealisasi pada pair terpilih. Tab **Pesanan terbuka** menampilkan pesanan aktif dan opsi peninjauan pembatalan. |
+
+### Riwayat pembelian, harga rata-rata, dan PnL
+
+1. Buka **Akun & pesanan**, pilih **Trade API 2.0**, lalu hubungkan API Key **V2** dengan izin **Reading**. Izin tersebut cukup untuk membuka riwayat.
+2. Klik aset di daftar **Saldo**. Jika aset punya beberapa pair, gunakan menu pair di samping tab. Di **Posisi & riwayat**, panel **Estimasi posisi spot** menampilkan **Rata-rata modal beli**, **Harga terakhir**, **Nilai pasar posisi**, dan **P/L belum terealisasi**. Pesanan yang masih aktif tersedia di **Pesanan terbuka**.
+3. **Riwayat transaksi** menampilkan pembelian saat pertama dibuka. Pilih **Jual** atau **Semua** untuk mengubah filter. Gunakan **Sebelumnya** dan **Berikutnya** untuk berpindah halaman, masing-masing hingga 20 transaksi. Setiap baris menunjukkan satu eksekusi, termasuk pengisian sebagian, beserta waktu, harga, jumlah, nilai, dan biaya jika tersedia.
+
+Aplikasi memuat data terbaru lebih dulu dan menelusuri hingga **364 hari** dalam jendela maksimal tujuh hari per permintaan. Jika pemuatan terhenti, klik **Perbarui akun** untuk mencoba lagi. [Dokumentasi riwayat eksekusi Indodax](https://github.com/btcid/indodax-official-api-docs/blob/master/INDODAX-TradeAPI-2-Private.md#trade-history)
+
+Harga beli rata-rata adalah biaya perolehan posisi tersisa dibagi jumlah asetnya. Aplikasi menggunakan rata-rata tertimbang, memasukkan biaya beli yang dapat dihitung dari data Indodax, dan mengurangi modal secara proporsional saat aset dijual. PnL belum terealisasi adalah nilai posisi pada harga terakhir dikurangi biaya perolehan. Persentasenya dihitung terhadap biaya perolehan. Misalnya, jika modal posisi Rp1.000.000 dan nilai pasarnya Rp1.120.000, estimasi PnL-nya **+Rp120.000 (+12%)** sebelum perkiraan biaya jual. Nominal mengikuti mata uang pair, seperti IDR atau USDT.
 
 ### Membaca sinyal lonjakan volume
 
@@ -47,8 +58,8 @@ Pair diperiksa bergiliran melalui API publik. Pemindai memerlukan riwayat yang c
 
 ## Menghubungkan API Key Indodax
 
-1. Buat API Key dan API Secret di menu **Trade API** pada situs Indodax. Pilih V1 atau V2 saat membuat key. [Panduan resmi integrasi API Indodax](https://help.indodax.com/hc/id/articles/5315217255833-Bagaimana-Cara-Mengintegrasikan-API-INDODAX)
-2. Aktifkan **Reading** untuk akses saldo dan pesanan. Tambahkan **Spot Trading** jika ingin membuat dan membatalkan pesanan. Biarkan izin penarikan dana nonaktif.
+1. Buat API Key dan API Secret di menu **Trade API** pada situs Indodax. Pilih V2 untuk fitur riwayat eksekusi. [Panduan resmi integrasi API Indodax](https://help.indodax.com/hc/id/articles/5315217255833-Bagaimana-Cara-Mengintegrasikan-API-INDODAX)
+2. Aktifkan **Reading** untuk akses saldo, pesanan, dan riwayat eksekusi pada V2. Tambahkan **Spot Trading** jika ingin membuat dan membatalkan pesanan. Biarkan izin penarikan dana nonaktif.
 3. Di Nusa IDXAPP, buka **Akun & pesanan**. Pilih **Trade API 2.0** untuk key V2 atau **API lama (TAPI)** untuk key V1. Masukkan API Key dan API Secret, lalu klik **Hubungkan**.
 4. Di **Terminal**, pilih pair aktif dan buka **Transaksi**. Pilih **Beli** atau **Jual**, lalu isi harga per unit dan jumlah aset. Gunakan titik untuk desimal, seperti 0.01, dan ikuti minimum serta kelipatan yang ditampilkan.
 5. Klik **Tinjau pesanan** untuk memeriksa pair, sisi, harga, jumlah, dan perkiraan nilai sebelum biaya. **Kirim pesanan** mengirim limit order ke akun Indodax Anda. Jika hasil pengiriman belum diketahui, periksa pesanan di Indodax sebelum mencoba lagi.
@@ -57,7 +68,11 @@ Pair diperiksa bergiliran melalui API publik. Pemindai memerlukan riwayat yang c
 
 ### Apakah Nusa IDXAPP bisa digunakan tanpa API Key Indodax?
 
-Ya. Daftar pasar, candlestick, buku order, favorit, pemindai volume, dan berita tersedia tanpa API Key. Koneksi akun diperlukan untuk membaca saldo dan pesanan pribadi serta mengirim atau membatalkan pesanan.
+Ya. Daftar pasar, candlestick, buku order, favorit, pemindai volume, dan berita tersedia tanpa API Key. Koneksi akun diperlukan untuk membaca saldo, riwayat eksekusi, dan pesanan pribadi, serta untuk mengirim atau membatalkan pesanan.
+
+### Mengapa rata-rata modal beli atau PnL belum tampil?
+
+Keduanya bergantung pada riwayat eksekusi yang memadai dan jumlah aset yang cocok dengan total saldo tersedia dan tertahan. Pembelian melalui pair lain, deposit, penarikan, hadiah, atau transaksi di luar periode yang dimuat dapat membuat biaya perolehan tidak tersedia. Untuk aset yang dipakai sebagai mata uang pembayaran pada pair lain, seperti USDT, aplikasi tetap menampilkan riwayat pair yang dipilih. Harga terakhir juga harus tersedia agar PnL bisa dihitung.
 
 ### Seberapa sering buku order Indodax diperbarui?
 
@@ -105,8 +120,8 @@ cargo +stable-x86_64-pc-windows-msvc test --locked --release -- --include-ignore
 
 ## Sumber data dan privasi
 
-- **Data pasar.** Daftar pair, ringkasan 24 jam, buku order, riwayat transaksi, dan grafik harga bersumber dari Indodax. [REST publik](https://github.com/btcid/indodax-official-api-docs/blob/master/Public-RestAPI.md) · [Trade API 2.0 publik](https://github.com/btcid/indodax-official-api-docs/blob/master/INDODAX-TradeAPI-2-Public.md) · [Implementasi riwayat grafik](src/exchange.rs)
-- **Akun.** API Key dan API Secret berada di memori selama sesi. API Secret dipakai di perangkat untuk membuat tanda tangan permintaan. API Key dan tanda tangan dikirim melalui HTTPS ke Indodax. [Trade API V1](https://github.com/btcid/indodax-official-api-docs/blob/master/Private-RestAPI.md) · [Trade API V2](https://github.com/btcid/indodax-official-api-docs/blob/master/INDODAX-TradeAPI-2-Private.md)
+- **Data pasar.** Daftar pair, ringkasan 24 jam, buku order, transaksi publik, dan grafik harga bersumber dari Indodax. [REST publik](https://github.com/btcid/indodax-official-api-docs/blob/master/Public-RestAPI.md) · [Trade API 2.0 publik](https://github.com/btcid/indodax-official-api-docs/blob/master/INDODAX-TradeAPI-2-Public.md) · [Implementasi riwayat grafik](src/exchange.rs)
+- **Akun.** API Key, API Secret, saldo, dan riwayat eksekusi berada di memori selama sesi. API Secret dipakai di perangkat untuk membuat tanda tangan permintaan. API Key dan tanda tangan dikirim melalui HTTPS ke Indodax. [Trade API V1](https://github.com/btcid/indodax-official-api-docs/blob/master/Private-RestAPI.md) · [Trade API V2](https://github.com/btcid/indodax-official-api-docs/blob/master/INDODAX-TradeAPI-2-Private.md)
 - **Berita.** Aplikasi mencocokkan nama dan simbol aset dengan judul RSS dari penerbit seperti CoinDesk, Cointelegraph, dan Decrypt, serta hasil pencarian Google News. Hasil Google News diberi penanda di daftar. Pencarian berita menggunakan nama dan simbol aset. [Implementasi sumber berita](src/news.rs)
 
 ## Bantuan

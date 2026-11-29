@@ -4,6 +4,7 @@ mod detector;
 mod exchange;
 mod favorites;
 mod news;
+mod position;
 mod ui;
 mod worker;
 

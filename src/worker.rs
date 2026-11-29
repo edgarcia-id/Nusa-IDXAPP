@@ -1,6 +1,7 @@
 use crate::detector::{DetectorConfig, MarketTrade, VolumeDetector};
 use crate::exchange::{self, Balance, Credentials, Indodax, OpenOrder, Pair, Ticker};
 use crate::news::fetch_asset_news;
+use crate::position::{PositionFee, PositionFill, PositionInput, PositionSide, calculate_position};
 use chrono::DateTime;
 use eframe::egui;
 use rust_decimal::Decimal;
@@ -12,12 +13,18 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub use crate::exchange::{ApiVersion, Side};
+pub use crate::exchange::{ApiVersion, Side, TradeFill};
+pub use crate::position::{PositionStatus, PositionUnavailable};
 
 const PAIR_REFRESH: Duration = Duration::from_secs(600);
 const SUMMARY_REFRESH: Duration = Duration::from_secs(12);
 const DEPTH_REFRESH: Duration = Duration::from_secs(7);
 const ACCOUNT_REFRESH: Duration = Duration::from_secs(25);
+const HISTORY_REFRESH: Duration = Duration::from_secs(60);
+const HISTORY_WINDOW_MS: u64 = exchange::TRADE_HISTORY_WINDOW_MS - 1000;
+const HISTORY_LOOKBACK_MS: u64 = 364 * 24 * 60 * 60 * 1000;
+const HISTORY_OVERLAP_MS: u64 = 1000;
+const HISTORY_CACHE_PAIRS: usize = 8;
 const SCAN_INTERVAL: Duration = Duration::from_millis(290);
 const SCAN_LANES: usize = 4;
 const SCAN_TICK: Duration = Duration::from_millis(20);
@@ -28,10 +35,12 @@ type Markets = Arc<RwLock<HashMap<String, Pair>>>;
 pub struct PairView {
     pub id: String,
     pub base: String,
+    pub account_asset: String,
     pub quote: String,
     pub quote_to_idr: Option<Decimal>,
     pub name: String,
     pub last: Option<f64>,
+    pub last_decimal: Option<Decimal>,
     pub change: Option<f64>,
     pub volume: Option<f64>,
     pub high: Option<f64>,
@@ -91,6 +100,27 @@ pub struct OrderView {
     pub kind: String,
 }
 
+#[derive(Clone)]
+pub struct AccountHistoryState {
+    pub fills: Arc<Vec<TradeFill>>,
+    pub position: PositionStatus,
+    pub from_ms: Option<u64>,
+    pub loading: bool,
+    pub warning: Option<String>,
+}
+
+impl Default for AccountHistoryState {
+    fn default() -> Self {
+        Self {
+            fills: Arc::default(),
+            position: PositionStatus::Unavailable(PositionUnavailable::IncompleteHistory),
+            from_ms: None,
+            loading: false,
+            warning: None,
+        }
+    }
+}
+
 pub struct SpikeView {
     pub pair: String,
     pub ratio: Option<f64>,
@@ -145,6 +175,7 @@ pub enum Command {
     },
     Disconnect,
     RefreshAccount,
+    WatchAccountHistory(bool),
     Submit(OrderDraft),
     Cancel(OrderView),
     SetScan(ScanConfig),
@@ -167,6 +198,10 @@ pub enum Event {
         balances: Vec<BalanceView>,
         orders: Vec<OrderView>,
         orders_current: bool,
+    },
+    AccountHistory {
+        pair: String,
+        state: AccountHistoryState,
     },
     Connected,
     Disconnected,
@@ -205,6 +240,7 @@ enum PrivateCommand {
     Disconnect,
     Select(String),
     Refresh,
+    WatchHistory(bool),
     Submit(OrderDraft),
     Cancel(OrderView),
 }
@@ -308,6 +344,10 @@ impl Worker {
                 .is_err(),
             Command::Disconnect => self.private.send(PrivateCommand::Disconnect).is_err(),
             Command::RefreshAccount => self.private.send(PrivateCommand::Refresh).is_err(),
+            Command::WatchAccountHistory(watching) => self
+                .private
+                .send(PrivateCommand::WatchHistory(watching))
+                .is_err(),
             Command::Submit(draft) => self.private.send(PrivateCommand::Submit(draft)).is_err(),
             Command::Cancel(order) => self.private.send(PrivateCommand::Cancel(order)).is_err(),
             Command::SetScan(config) => self.scan.send(config).is_err(),
@@ -369,7 +409,7 @@ pub fn order_book_total_idr(
     price.checked_mul(quantity)?.checked_mul(quote_to_idr?)
 }
 
-fn view_pair(pair: &Pair, tickers: &HashMap<String, Ticker>) -> PairView {
+fn view_pair(pair: &Pair, tickers: &HashMap<String, Ticker>, mark_fresh: bool) -> PairView {
     let ticker = tickers.get(&pair.ticker_id);
     let last = ticker.and_then(|ticker| number(ticker.last));
     let change = last
@@ -379,6 +419,7 @@ fn view_pair(pair: &Pair, tickers: &HashMap<String, Ticker>) -> PairView {
     PairView {
         id: pair.id.clone(),
         base: pair.traded_currency_unit.to_uppercase(),
+        account_asset: pair.traded_currency.to_uppercase(),
         quote: pair.base_currency.to_uppercase(),
         quote_to_idr: quote_to_idr(&pair.base_currency, tickers),
         name: if pair.asset_name.is_empty() {
@@ -387,6 +428,7 @@ fn view_pair(pair: &Pair, tickers: &HashMap<String, Ticker>) -> PairView {
             pair.asset_name.clone()
         },
         last,
+        last_decimal: ticker.filter(|_| mark_fresh).and_then(|ticker| ticker.last),
         change,
         volume: ticker.and_then(|ticker| number(ticker.volume_quote)),
         high: ticker.and_then(|ticker| number(ticker.high)),
@@ -404,6 +446,7 @@ fn public_loop(api: Arc<Indodax>, markets: Markets, rx: Receiver<PublicCommand>,
     let mut summary_at = pairs_at;
     let mut depth_at = pairs_at;
     let mut tickers = HashMap::new();
+    let mut mark_fresh = false;
     let mut market_error = None;
     let mut pair_error = None;
     let mut depth_error = None;
@@ -459,15 +502,20 @@ fn public_loop(api: Arc<Indodax>, markets: Markets, rx: Receiver<PublicCommand>,
             match api.summaries() {
                 Ok(values) => {
                     tickers = values;
+                    mark_fresh = true;
                     market_error = None;
                     changed = true;
                 }
-                Err(err) => report_error(
-                    &events,
-                    &mut market_error,
-                    "Ringkasan pasar",
-                    err.to_string(),
-                ),
+                Err(err) => {
+                    changed |= mark_fresh;
+                    mark_fresh = false;
+                    report_error(
+                        &events,
+                        &mut market_error,
+                        "Ringkasan pasar",
+                        err.to_string(),
+                    );
+                }
             }
         }
         if changed {
@@ -479,7 +527,7 @@ fn public_loop(api: Arc<Indodax>, markets: Markets, rx: Receiver<PublicCommand>,
                         if let Some(ticker) = tickers.get(&pair.ticker_id) {
                             pair.asset_name.clone_from(&ticker.name);
                         }
-                        view_pair(pair, &tickers)
+                        view_pair(pair, &tickers, mark_fresh)
                     })
                     .collect()
             };
@@ -653,17 +701,18 @@ fn news_loop(markets: Markets, rx: Receiver<NewsRequest>, events: Events) {
     }
 }
 
-fn balance_views(mut balances: Vec<Balance>) -> Vec<BalanceView> {
-    balances.retain(|balance| !balance.free.is_zero() || !balance.locked.is_zero());
-    balances.sort_by(|a, b| a.asset.cmp(&b.asset));
-    balances
-        .into_iter()
+fn balance_views(balances: &[Balance]) -> Vec<BalanceView> {
+    let mut views: Vec<_> = balances
+        .iter()
+        .filter(|balance| !balance.free.is_zero() || !balance.locked.is_zero())
         .map(|balance| BalanceView {
             asset: balance.asset.to_uppercase(),
             available: decimal_text(balance.free),
             hold: decimal_text(balance.locked),
         })
-        .collect()
+        .collect();
+    views.sort_unstable_by(|a, b| a.asset.cmp(&b.asset));
+    views
 }
 
 fn order_views(pair: &str, orders: &[OpenOrder]) -> Vec<OrderView> {
@@ -694,8 +743,11 @@ fn private_loop(api: Arc<Indodax>, markets: Markets, rx: Receiver<PrivateCommand
     let mut selected = String::new();
     let mut account_cache = AccountCache::default();
     let mut refresh_at = Instant::now();
+    let mut watching_history = false;
 
     loop {
+        let mut history_changed = false;
+        let mut retry_history = false;
         let command = match rx.recv_timeout(Duration::from_millis(150)) {
             Ok(command) => Some(command),
             Err(RecvTimeoutError::Timeout) => None,
@@ -720,6 +772,7 @@ fn private_loop(api: Arc<Indodax>, markets: Markets, rx: Receiver<PrivateCommand
                             );
                             credentials = Some(new_credentials);
                             refresh_at = Instant::now() + ACCOUNT_REFRESH;
+                            history_changed = true;
                         }
                         Err(err) => events.emit(Event::ConnectionFailed(err.to_string())),
                     }
@@ -732,8 +785,18 @@ fn private_loop(api: Arc<Indodax>, markets: Markets, rx: Receiver<PrivateCommand
                 PrivateCommand::Select(pair) => {
                     selected = pair;
                     refresh_at = Instant::now();
+                    history_changed = true;
                 }
-                PrivateCommand::Refresh => refresh_at = Instant::now(),
+                PrivateCommand::Refresh => {
+                    refresh_at = Instant::now();
+                    retry_history = true;
+                }
+                PrivateCommand::WatchHistory(watching) => {
+                    if watching && !watching_history {
+                        history_changed = true;
+                    }
+                    watching_history = watching;
+                }
                 PrivateCommand::Submit(draft) => {
                     let result = (|| {
                         let credentials = credentials
@@ -751,6 +814,7 @@ fn private_loop(api: Arc<Indodax>, markets: Markets, rx: Receiver<PrivateCommand
                     })();
                     finish_action(&events, result);
                     refresh_at = Instant::now();
+                    retry_history = true;
                 }
                 PrivateCommand::Cancel(view) => {
                     let result = (|| {
@@ -779,6 +843,7 @@ fn private_loop(api: Arc<Indodax>, markets: Markets, rx: Receiver<PrivateCommand
                     })();
                     finish_action(&events, result);
                     refresh_at = Instant::now();
+                    retry_history = true;
                 }
             }
         }
@@ -788,6 +853,7 @@ fn private_loop(api: Arc<Indodax>, markets: Markets, rx: Receiver<PrivateCommand
             .filter(|_| Instant::now() >= refresh_at)
         {
             refresh_at = Instant::now() + ACCOUNT_REFRESH;
+            history_changed = true;
             match api.account(credentials) {
                 Ok(balances) => emit_account(
                     &api,
@@ -799,8 +865,41 @@ fn private_loop(api: Arc<Indodax>, markets: Markets, rx: Receiver<PrivateCommand
                     balances,
                 ),
                 Err(err) => {
+                    account_cache.balances = None;
                     report_error(&events, &mut account_cache.error, "Akun", err.to_string())
                 }
+            }
+        }
+        if watching_history
+            && let Some(credentials) = credentials.as_ref()
+            && let Ok(pair) = pair_by_id(&markets, &selected)
+        {
+            let now = api.history_now_ms().unwrap_or_else(|_| unix_ms());
+            let history = cached_history(&mut account_cache.histories, &selected, now);
+            if retry_history {
+                history.warning = None;
+                history.refresh_at = Instant::now();
+                history_changed = true;
+            }
+            let pending_window = history.pending_window(now);
+            if let Some((from, to)) = pending_window {
+                let result = api.trade_history(credentials, &pair, from, to);
+                history.accept_window(result);
+                history_changed = true;
+            }
+            if history_changed {
+                let wallet_quote = markets.read().unwrap().values().any(|market| {
+                    market
+                        .base_currency
+                        .eq_ignore_ascii_case(&pair.traded_currency)
+                        || market
+                            .base_currency
+                            .eq_ignore_ascii_case(&pair.traded_currency_unit)
+                });
+                events.emit(Event::AccountHistory {
+                    pair: selected.clone(),
+                    state: history.view(&pair, account_cache.balances.as_deref(), wallet_quote),
+                });
             }
         }
     }
@@ -810,6 +909,213 @@ fn private_loop(api: Arc<Indodax>, markets: Markets, rx: Receiver<PrivateCommand
 struct AccountCache {
     orders: (String, Vec<OpenOrder>),
     error: Option<String>,
+    balances: Option<Vec<Balance>>,
+    histories: HashMap<String, HistoryEntry>,
+}
+
+struct HistoryEntry {
+    fills: Arc<Vec<TradeFill>>,
+    lower_limit: u64,
+    initial_end: u64,
+    covered_from: Option<u64>,
+    warning: Option<String>,
+    refresh_at: Instant,
+    used_at: Instant,
+}
+
+impl HistoryEntry {
+    fn new(now: u64) -> Self {
+        Self {
+            fills: Arc::default(),
+            lower_limit: now.saturating_sub(HISTORY_LOOKBACK_MS),
+            initial_end: now,
+            covered_from: None,
+            warning: None,
+            refresh_at: Instant::now(),
+            used_at: Instant::now(),
+        }
+    }
+
+    fn complete(&self) -> bool {
+        self.covered_from == Some(self.lower_limit)
+    }
+
+    fn pending_window(&mut self, now: u64) -> Option<(u64, u64)> {
+        if self.warning.is_some() {
+            return None;
+        }
+        if !self.complete() {
+            // Small overlap protects both inclusive boundaries and legacy second granularity.
+            let to = self.covered_from.map_or(self.initial_end, |from| {
+                (from + HISTORY_OVERLAP_MS).min(self.initial_end)
+            });
+            return Some((
+                to.saturating_sub(HISTORY_WINDOW_MS).max(self.lower_limit),
+                to,
+            ));
+        }
+        if Instant::now() < self.refresh_at || now <= self.initial_end {
+            return None;
+        }
+        if now - self.initial_end > HISTORY_WINDOW_MS - HISTORY_OVERLAP_MS {
+            *self = Self::new(now);
+            return self.pending_window(now);
+        }
+        Some((self.initial_end.saturating_sub(HISTORY_OVERLAP_MS), now))
+    }
+
+    fn accept_window(&mut self, result: Result<exchange::TradeHistory, exchange::ApiError>) {
+        let window = match result {
+            Ok(window) => window,
+            Err(err) => {
+                self.warning = Some(err.to_string());
+                return;
+            }
+        };
+        if !window.fills.is_empty() {
+            let fills = Arc::make_mut(&mut self.fills);
+            fills.extend(window.fills);
+            fills.sort_unstable_by(|a, b| {
+                b.timestamp_ms
+                    .cmp(&a.timestamp_ms)
+                    .then_with(|| {
+                        b.trade_id
+                            .parse::<u64>()
+                            .ok()
+                            .cmp(&a.trade_id.parse::<u64>().ok())
+                    })
+                    .then_with(|| b.trade_id.cmp(&a.trade_id))
+                    .then_with(|| b.order_id.cmp(&a.order_id))
+                    .then_with(|| (b.side == Side::Buy).cmp(&(a.side == Side::Buy)))
+            });
+            fills.dedup_by(|a, b| {
+                a.trade_id == b.trade_id && a.order_id == b.order_id && a.side == b.side
+            });
+        }
+        if !window.complete {
+            self.warning = window
+                .warning
+                .or_else(|| Some("Sebagian transaksi tidak dikembalikan oleh Indodax.".into()));
+            return;
+        }
+        if !self.complete() {
+            self.covered_from = Some(window.from_ms);
+        }
+        if self.complete() {
+            self.initial_end = window.to_ms.max(self.initial_end);
+            self.refresh_at = Instant::now() + HISTORY_REFRESH;
+        }
+    }
+
+    fn view(
+        &self,
+        pair: &Pair,
+        balances: Option<&[Balance]>,
+        used_as_quote: bool,
+    ) -> AccountHistoryState {
+        let base = &pair.traded_currency;
+        let symbol = &pair.traded_currency_unit;
+        let balance = balances.and_then(|balances| {
+            balances
+                .iter()
+                .find(|item| item.asset.eq_ignore_ascii_case(base))
+                .or_else(|| {
+                    balances
+                        .iter()
+                        .find(|item| item.asset.eq_ignore_ascii_case(symbol))
+                })
+                .map_or(Some(Decimal::ZERO), |item| {
+                    item.free.checked_add(item.locked)
+                })
+        });
+        let loading = !self.complete() && self.warning.is_none();
+        let position = match balance {
+            None => PositionStatus::Unavailable(PositionUnavailable::InvalidBalance),
+            Some(balance) => {
+                let complete = self.complete() && self.warning.is_none();
+                let fills: Vec<_> = if complete && balance > Decimal::ZERO && !used_as_quote {
+                    self.fills
+                        .iter()
+                        .rev()
+                        .map(|fill| position_fill(fill, pair))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                calculate_position(PositionInput {
+                    fills: &fills,
+                    history_complete: complete,
+                    other_pair_activity: used_as_quote,
+                    asset_balance: balance,
+                    balance_tolerance: Decimal::ZERO,
+                    mark_price: None,
+                })
+            }
+        };
+        AccountHistoryState {
+            fills: Arc::clone(&self.fills),
+            position,
+            from_ms: self.covered_from,
+            loading,
+            warning: self.warning.clone(),
+        }
+    }
+}
+
+fn cached_history<'a>(
+    histories: &'a mut HashMap<String, HistoryEntry>,
+    selected: &str,
+    now: u64,
+) -> &'a mut HistoryEntry {
+    if !histories.contains_key(selected)
+        && histories.len() >= HISTORY_CACHE_PAIRS
+        && let Some(oldest) = histories.iter().min_by_key(|(_, entry)| entry.used_at)
+    {
+        let oldest = oldest.0.clone();
+        histories.remove(&oldest);
+    }
+    let history = histories
+        .entry(selected.to_string())
+        .or_insert_with(|| HistoryEntry::new(now));
+    history.used_at = Instant::now();
+    history
+}
+
+fn position_fill(fill: &TradeFill, pair: &Pair) -> PositionFill {
+    let fee = match &fill.commission {
+        None => PositionFee::Unknown,
+        Some(fee) if fee.amount.is_zero() => PositionFee::Zero,
+        Some(fee) => match fee.asset.as_deref() {
+            Some(asset)
+                if asset.eq_ignore_ascii_case(&pair.traded_currency)
+                    || asset.eq_ignore_ascii_case(&pair.traded_currency_unit) =>
+            {
+                PositionFee::Base(fee.amount)
+            }
+            Some(asset) if asset.eq_ignore_ascii_case(&pair.base_currency) => {
+                PositionFee::Quote(fee.amount)
+            }
+            Some(_) => PositionFee::Other,
+            None => PositionFee::Unknown,
+        },
+    };
+    PositionFill {
+        side: match fill.side {
+            Side::Buy => PositionSide::Buy,
+            Side::Sell => PositionSide::Sell,
+        },
+        base_quantity: fill.quantity,
+        quote_quantity: fill.quote_quantity,
+        quote_quantity_estimated: !fill.quote_quantity_exact,
+        fee,
+    }
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 fn emit_account(
@@ -840,9 +1146,11 @@ fn emit_account(
             }
         }
     }
+    let views = balance_views(&balances);
+    cache.balances = Some(balances);
     events.emit(Event::Account {
         pair: selected.to_string(),
-        balances: balance_views(balances),
+        balances: views,
         orders,
         orders_current,
     });
@@ -1121,6 +1429,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn history_windows_cover_the_lookback_and_keep_refresh_incremental() {
+        let now = 1_790_000_000_123;
+        let mut history = HistoryEntry::new(now);
+        let mut previous_start = None;
+        let mut windows = 0;
+        while !history.complete() {
+            let (from, to) = history.pending_window(now).unwrap();
+            assert!(from < to && to - from <= exchange::TRADE_HISTORY_WINDOW_MS);
+            assert!(previous_start.is_none_or(|previous| from < previous && to > previous));
+            history.accept_window(Ok(exchange::TradeHistory {
+                fills: Vec::new(),
+                complete: true,
+                from_ms: from,
+                to_ms: to,
+                warning: None,
+            }));
+            windows += 1;
+            previous_start = Some(from);
+        }
+        assert_eq!(windows, 53);
+        assert_eq!(previous_start, Some(now - HISTORY_LOOKBACK_MS));
+        assert_eq!(history.pending_window(now + 1000), None);
+        history.refresh_at = Instant::now();
+        assert_eq!(
+            history.pending_window(now + 60_000),
+            Some((now - HISTORY_OVERLAP_MS, now + 60_000))
+        );
+    }
+
+    #[test]
     fn book_total_uses_the_level_price_and_quantity_in_rupiah() {
         let price = Decimal::from(1_097_492_000);
         let quantity = Decimal::new(72_264_291, 8);
@@ -1175,7 +1513,7 @@ mod tests {
         for id in ["btcidr", "btcusdt"] {
             let pair = pairs.iter().find(|pair| pair.id == id).unwrap();
             assert!(pair.is_active());
-            let view = view_pair(pair, &tickers);
+            let view = view_pair(pair, &tickers, true);
             assert!(view.last.is_some_and(|price| price > 0.0));
             assert!(view.quote_to_idr.is_some_and(|rate| rate > Decimal::ZERO));
             assert!(view.volume.is_some_and(|volume| volume > 0.0));

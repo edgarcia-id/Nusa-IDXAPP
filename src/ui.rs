@@ -7,8 +7,9 @@ use zeroize::Zeroize;
 
 use crate::favorites::Favorites;
 use crate::worker::{
-    ApiVersion, BalanceView, CandleView, Command, Event, MarketView, NewsView, OrderDraft,
-    OrderView, PairView, ScanConfig, Side, SpikeView, Timeframe, Worker, order_book_total_idr,
+    AccountHistoryState, ApiVersion, BalanceView, CandleView, Command, Event, MarketView, NewsView,
+    OrderDraft, OrderView, PairView, PositionStatus, PositionUnavailable, ScanConfig, Side,
+    SpikeView, Timeframe, TradeFill, Worker, order_book_total_idr,
 };
 
 const BACKGROUND: Color32 = Color32::from_rgb(8, 15, 25);
@@ -22,6 +23,7 @@ const ACCENT: Color32 = Color32::from_rgb(91, 225, 212);
 const GREEN: Color32 = Color32::from_rgb(109, 221, 171);
 const RED: Color32 = Color32::from_rgb(251, 144, 155);
 const AMBER: Color32 = Color32::from_rgb(245, 198, 123);
+const HISTORY_PAGE_SIZE: usize = 20;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -29,6 +31,12 @@ enum Tab {
     Scan,
     News,
     Account,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccountTab {
+    History,
+    Orders,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -98,6 +106,11 @@ pub struct App {
     favorites_only: bool,
     book: Option<MarketView>,
     balances: Vec<BalanceView>,
+    balances_loaded: bool,
+    account_tab: AccountTab,
+    account_history: AccountHistoryState,
+    history_side: Option<Side>,
+    history_page: usize,
     orders: Vec<OrderView>,
     orders_pair: String,
     orders_current: bool,
@@ -146,6 +159,11 @@ impl App {
             favorites_only: false,
             book: None,
             balances: Vec::new(),
+            balances_loaded: false,
+            account_tab: AccountTab::History,
+            account_history: AccountHistoryState::default(),
+            history_side: Some(Side::Buy),
+            history_page: 0,
             orders: Vec::new(),
             orders_pair: String::new(),
             orders_current: false,
@@ -224,6 +242,7 @@ impl App {
                     orders_current,
                 } if self.connection == Connection::Online => {
                     self.balances = balances;
+                    self.balances_loaded = true;
                     if pair == self.selected {
                         self.orders = orders;
                         self.orders_pair = pair;
@@ -231,12 +250,22 @@ impl App {
                     }
                 }
                 Event::Account { .. } => {}
+                Event::AccountHistory { pair, state } => {
+                    if self.connection == Connection::Online && pair == self.selected {
+                        self.account_history = state;
+                    }
+                }
                 Event::Connected => {
                     self.connection = Connection::Online;
+                    self.account_history.loading =
+                        self.tab == Tab::Account && !self.selected.is_empty();
                 }
                 Event::Disconnected => {
                     self.connection = Connection::Offline;
                     self.balances.clear();
+                    self.balances_loaded = false;
+                    self.account_history = AccountHistoryState::default();
+                    self.history_page = 0;
                     self.orders.clear();
                     self.orders_pair.clear();
                     self.orders_current = false;
@@ -269,6 +298,11 @@ impl App {
         }
         if self.send(Command::SelectMarket(pair.clone())) {
             self.selected = pair;
+            self.account_history = AccountHistoryState {
+                loading: self.connection == Connection::Online && self.tab == Tab::Account,
+                ..Default::default()
+            };
+            self.history_page = 0;
             self.book = None;
             self.candles = Feed::Loading;
             self.news = Feed::Idle;
@@ -285,6 +319,15 @@ impl App {
     }
 
     fn open_tab(&mut self, tab: Tab) {
+        let watches_history = tab == Tab::Account;
+        if watches_history != (self.tab == Tab::Account)
+            && self.send(Command::WatchAccountHistory(watches_history))
+            && watches_history
+            && self.connection == Connection::Online
+            && !self.selected.is_empty()
+        {
+            self.account_history.loading = true;
+        }
         self.tab = tab;
         if tab == Tab::News && matches!(self.news, Feed::Idle) {
             self.load_news(false);
@@ -1012,7 +1055,7 @@ impl App {
 
         let connected = self.connection == Connection::Online;
         if !connected && ui.button("Hubungkan API Indodax").clicked() {
-            self.tab = Tab::Account;
+            self.open_tab(Tab::Account);
         }
 
         ui.add_enabled_ui(active && self.pending.is_none(), |ui| {
@@ -1240,7 +1283,7 @@ impl App {
                 });
             if let Some(pair) = chosen {
                 self.select_pair(pair);
-                self.tab = Tab::Markets;
+                self.open_tab(Tab::Markets);
             }
         });
     }
@@ -1258,8 +1301,11 @@ impl App {
 
             if self.connection == Connection::Online {
                 ui.horizontal(|ui| {
-                    if ui.button("Perbarui akun").clicked() {
-                        self.send(Command::RefreshAccount);
+                    if ui.button("Perbarui akun").clicked()
+                        && self.send(Command::RefreshAccount)
+                        && !self.selected.is_empty()
+                    {
+                        self.account_history.loading = true;
                     }
                     if ui
                         .add_enabled(
@@ -1275,7 +1321,7 @@ impl App {
                 return;
             }
 
-            ui.label(quiet("Kredensial hanya disimpan di memori selama sesi."));
+            ui.label(quiet("Gunakan izin Reading untuk saldo dan riwayat. Kredensial disimpan di memori selama sesi."));
             ui.add_enabled_ui(self.connection == Connection::Offline, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Versi API");
@@ -1323,7 +1369,7 @@ impl App {
 
         ui.add_space(10.0);
         if ui.available_width() >= 925.0 {
-            let balance_width = (ui.available_width() * 0.32).min(380.0);
+            let balance_width = (ui.available_width() * 0.29).clamp(270.0, 350.0);
             ui.horizontal_top(|ui| {
                 ui.allocate_ui_with_layout(
                     egui::vec2(balance_width, 0.0),
@@ -1333,37 +1379,74 @@ impl App {
                 ui.allocate_ui_with_layout(
                     egui::vec2(ui.available_width(), 0.0),
                     Layout::top_down(Align::Min),
-                    |ui| self.order_list(ui),
+                    |ui| self.account_detail(ui),
                 );
             });
         } else {
-            self.order_list(ui);
-            ui.add_space(10.0);
             self.balance_list(ui);
+            ui.add_space(10.0);
+            self.account_detail(ui);
         }
     }
 
-    fn balance_list(&self, ui: &mut egui::Ui) {
+    fn balance_list(&mut self, ui: &mut egui::Ui) {
+        let mut chosen = None;
         surface().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.label(RichText::new("Saldo").size(19.0).strong());
-            if self.balances.is_empty() {
-                ui.label(quiet("Belum ada saldo yang ditampilkan."));
+            if !self.balances_loaded {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(quiet("Memuat saldo Indodax…"));
+                });
                 return;
             }
+            if self.balances.is_empty() {
+                ui.label(quiet("Saldo akun ini kosong."));
+                return;
+            }
+            ui.label(quiet("Pilih aset untuk melihat posisi dan riwayatnya.").size(12.0));
+
+            let selected_asset = self
+                .markets
+                .iter()
+                .find(|pair| pair.id == self.selected)
+                .and_then(|pair| self.balance_for_pair(pair))
+                .map(|balance| balance.asset.as_str());
             egui::ScrollArea::horizontal()
                 .id_salt("balances_horizontal")
                 .show(ui, |ui| {
                     egui::Grid::new("balance_grid")
                         .striped(true)
-                        .spacing(egui::vec2(15.0, 8.0))
+                        .spacing(egui::vec2(13.0, 8.0))
                         .show(ui, |ui| {
                             for title in ["Aset", "Tersedia", "Tertahan"] {
                                 ui.label(quiet(title));
                             }
                             ui.end_row();
                             for balance in &self.balances {
-                                ui.label(RichText::new(balance.asset.to_uppercase()).strong());
+                                let asset = balance.asset.to_uppercase();
+                                if let Some(pair) = preferred_account_pair(&self.markets, &asset) {
+                                    let selected = selected_asset
+                                        .is_some_and(|value| value.eq_ignore_ascii_case(&asset));
+                                    if ui
+                                        .selectable_label(
+                                            selected,
+                                            RichText::new(&asset).color(ACCENT).strong(),
+                                        )
+                                        .on_hover_text(format!(
+                                            "Lihat posisi dan riwayat {}",
+                                            symbol(pair)
+                                        ))
+                                        .clicked()
+                                    {
+                                        chosen = Some(pair.id.clone());
+                                    }
+                                } else {
+                                    ui.label(RichText::new(&asset).strong()).on_hover_text(
+                                        "Belum ada pair dengan aset ini sebagai aset dasar.",
+                                    );
+                                }
                                 ui.label(figures(&balance.available, TEXT));
                                 ui.label(figures(&balance.hold, MUTED));
                                 ui.end_row();
@@ -1371,6 +1454,303 @@ impl App {
                         });
                 });
         });
+        if let Some(pair) = chosen {
+            self.account_tab = AccountTab::History;
+            self.select_pair(pair);
+        }
+    }
+
+    fn account_detail(&mut self, ui: &mut egui::Ui) {
+        let mut chosen = None;
+        surface().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                for (tab, label) in [
+                    (AccountTab::History, "Posisi & riwayat"),
+                    (AccountTab::Orders, "Pesanan terbuka"),
+                ] {
+                    if ui.add(selector(label, self.account_tab == tab)).clicked() {
+                        self.account_tab = tab;
+                    }
+                }
+                if let Some(active) = self.markets.iter().find(|pair| pair.id == self.selected) {
+                    let mut pairs = self.markets.iter().filter(|pair| {
+                        pair.account_asset
+                            .eq_ignore_ascii_case(&active.account_asset)
+                    });
+                    if pairs.clone().nth(1).is_some() {
+                        egui::ComboBox::from_id_salt("account_pair_choice")
+                            .selected_text(symbol(active))
+                            .show_ui(ui, |ui| {
+                                for pair in pairs.by_ref() {
+                                    if ui
+                                        .selectable_label(pair.id == active.id, symbol(pair))
+                                        .clicked()
+                                    {
+                                        chosen = Some(pair.id.clone());
+                                    }
+                                }
+                            });
+                    } else {
+                        ui.label(RichText::new(symbol(active)).color(ACCENT));
+                    }
+                }
+            });
+        });
+        if let Some(pair) = chosen {
+            self.select_pair(pair);
+        }
+        ui.add_space(8.0);
+        match self.account_tab {
+            AccountTab::History => self.account_history_panel(ui),
+            AccountTab::Orders => self.order_list(ui),
+        }
+    }
+
+    fn account_history_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(pair) = self.markets.iter().find(|pair| pair.id == self.selected) else {
+            surface().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(quiet(
+                    "Pilih aset atau pair untuk melihat posisi dan riwayat.",
+                ));
+            });
+            return;
+        };
+
+        let base = pair.base.to_uppercase();
+        let quote = pair.quote.to_uppercase();
+        let last_price = pair.last_decimal;
+        let state = &self.account_history;
+        let asset_balance = self
+            .balances_loaded
+            .then(|| self.balance_quantity(pair))
+            .flatten();
+
+        surface().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("Estimasi posisi spot").size(19.0).strong());
+            ui.label(quiet("Modal rata-rata tertimbang dihitung dari eksekusi pada pair terpilih dan dicocokkan dengan saldo total. Deposit, reward, swap, atau transaksi di pair lain dapat membuat modal tidak dapat dihitung.").size(12.0));
+
+            let position = match &state.position {
+                PositionStatus::Known(metrics) => Some(metrics),
+                _ => None,
+            };
+            let mark = position.and_then(|metrics| metrics.at_price(last_price));
+            let currency_places = if quote == "IDR" { 2 } else { 6 };
+            let pnl_color = mark.map_or(MUTED, |value| {
+                if value.unrealized_quote > Decimal::ZERO {
+                    GREEN
+                } else if value.unrealized_quote < Decimal::ZERO {
+                    RED
+                } else {
+                    MUTED
+                }
+            });
+            let pnl_text = mark.map_or_else(
+                || "—".to_owned(),
+                |value| {
+                    format!(
+                        "{} {quote} ({}%)",
+                        signed_decimal(value.unrealized_quote, currency_places),
+                        signed_decimal(value.unrealized_percent, 2),
+                    )
+                },
+            );
+
+            ui.columns(3, |columns| {
+                metric(
+                    &mut columns[0], "Saldo total (tersedia + tertahan)",
+                    decimal_metric(asset_balance, &base, None), TEXT,
+                );
+                metric(
+                    &mut columns[1], "Rata-rata modal beli",
+                    decimal_metric(position.map(|value| value.average_cost), &quote, Some(8)), TEXT,
+                );
+                metric(&mut columns[2], "P/L belum terealisasi", pnl_text, pnl_color);
+            });
+            ui.columns(3, |columns| {
+                metric(
+                    &mut columns[0], "Harga terakhir",
+                    decimal_metric(mark.map(|value| value.price).or(last_price), &quote, None), TEXT,
+                );
+                metric(
+                    &mut columns[1], "Modal posisi",
+                    decimal_metric(position.map(|value| value.total_cost), &quote, Some(currency_places)), TEXT,
+                );
+                metric(
+                    &mut columns[2], "Nilai pasar posisi",
+                    decimal_metric(mark.map(|value| value.market_value), &quote, Some(currency_places)), TEXT,
+                );
+            });
+
+            match state.position {
+                PositionStatus::Known(metrics) => {
+                    if mark.is_none() {
+                        let reason = if last_price.is_none() {
+                            "Harga pasar terkini belum tersedia untuk menghitung P/L."
+                        } else {
+                            "P/L belum dapat dihitung dari harga terakhir dan modal posisi."
+                        };
+                        ui.label(quiet(reason).size(12.0));
+                    }
+                    if metrics.excludes_unknown_fees {
+                        ui.label(quiet("Biaya yang tidak dilaporkan belum termasuk dalam estimasi.").size(12.0));
+                    }
+                    if metrics.quote_quantity_estimated {
+                        ui.label(quiet("Sebagian nilai pembelian ditaksir dari harga × jumlah aset.").size(12.0));
+                    }
+                    if !metrics.balance_difference.is_zero() {
+                        ui.label(quiet(format!(
+                            "Jumlah yang dapat ditelusuri {} {base}. Selisih dengan saldo {} {base}.",
+                            decimal_number(metrics.quantity),
+                            signed_decimal(metrics.balance_difference, metrics.balance_difference.scale()),
+                        )).size(12.0));
+                    }
+                }
+                PositionStatus::NoPosition => {
+                    ui.label(quiet("Saldo aset ini nol. Riwayat eksekusi tetap dapat dilihat.").size(12.0));
+                }
+                PositionStatus::Unavailable(reason) if !state.loading => {
+                    ui.label(RichText::new(position_unavailable_text(reason)).color(AMBER).size(12.0));
+                }
+                PositionStatus::Unavailable(_) => {}
+            };
+        });
+
+        ui.add_space(8.0);
+        let mut side = self.history_side;
+        let mut page = self.history_page;
+        surface().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Riwayat transaksi").size(19.0).strong());
+                for (candidate, label) in [
+                    (Some(Side::Buy), "Beli"),
+                    (Some(Side::Sell), "Jual"),
+                    (None, "Semua"),
+                ] {
+                    if ui.add(selector(label, side == candidate)).clicked() {
+                        side = candidate;
+                    }
+                }
+            });
+            if let Some(from) = state.from_ms {
+                ui.label(
+                    quiet(format!(
+                        "Rentang dimuat sejak {}",
+                        wib_time(from / 1000, "%d/%m/%Y %H:%M WIB")
+                    ))
+                    .size(12.0),
+                );
+            }
+            if let Some(warning) = &state.warning {
+                ui.label(RichText::new(warning).color(AMBER).size(12.0));
+            }
+            if state.loading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    let message = if state.fills.is_empty() {
+                        "Memuat riwayat transaksi Indodax…"
+                    } else {
+                        "Memuat riwayat tambahan…"
+                    };
+                    ui.label(quiet(message));
+                });
+            }
+
+            let matching = state
+                .fills
+                .iter()
+                .filter(|fill| side.is_none_or(|side| fill.side == side));
+            let count = matching.clone().count();
+            if side != self.history_side {
+                page = 0;
+            }
+            if count == 0 {
+                if !state.loading && state.warning.is_none() {
+                    let message = match side {
+                        Some(Side::Buy) => "Tidak ada transaksi beli pada riwayat yang dimuat.",
+                        Some(Side::Sell) => "Tidak ada transaksi jual pada riwayat yang dimuat.",
+                        None => "Tidak ada transaksi pada riwayat yang dimuat.",
+                    };
+                    ui.label(quiet(message));
+                }
+                return;
+            }
+
+            let page_count = count.div_ceil(HISTORY_PAGE_SIZE);
+            page = page.min(page_count - 1);
+            let offset = page * HISTORY_PAGE_SIZE;
+            let end = (offset + HISTORY_PAGE_SIZE).min(count);
+            egui::ScrollArea::both()
+                .id_salt(("account_fills", &self.selected, side.map(Side::label), page))
+                .max_height(270.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    egui::Grid::new("account_fills_grid")
+                        .striped(true)
+                        .spacing(egui::vec2(13.0, 7.0))
+                        .show(ui, |ui| {
+                            for title in [
+                                "Waktu (WIB)".to_owned(),
+                                "Sisi".to_owned(),
+                                format!("Harga ({quote})"),
+                                format!("Jumlah ({base})"),
+                                format!("Nilai ({quote})"),
+                                "Biaya".to_owned(),
+                            ] {
+                                ui.label(quiet(title));
+                            }
+                            ui.end_row();
+                            for fill in matching.skip(offset).take(HISTORY_PAGE_SIZE) {
+                                account_fill_row(ui, fill);
+                            }
+                        });
+                });
+            ui.horizontal(|ui| {
+                ui.label(quiet(format!("{}–{end} dari {count} transaksi", offset + 1)).size(12.0));
+                if ui
+                    .add_enabled(page > 0, egui::Button::new("Sebelumnya").small())
+                    .clicked()
+                {
+                    page = page.saturating_sub(1);
+                    ui.ctx().request_repaint();
+                }
+                if ui
+                    .add_enabled(
+                        page + 1 < page_count,
+                        egui::Button::new("Berikutnya").small(),
+                    )
+                    .clicked()
+                {
+                    page += 1;
+                    ui.ctx().request_repaint();
+                }
+            });
+        });
+        self.history_side = side;
+        self.history_page = page;
+    }
+
+    fn balance_for_pair(&self, pair: &PairView) -> Option<&BalanceView> {
+        self.balances
+            .iter()
+            .find(|balance| balance.asset.eq_ignore_ascii_case(&pair.account_asset))
+            .or_else(|| {
+                self.balances
+                    .iter()
+                    .find(|balance| balance.asset.eq_ignore_ascii_case(&pair.base))
+            })
+    }
+
+    fn balance_quantity(&self, pair: &PairView) -> Option<Decimal> {
+        self.balance_for_pair(pair)
+            .map_or(Some(Decimal::ZERO), |balance| {
+                let available = balance.available.parse::<Decimal>().ok()?;
+                let hold = balance.hold.parse::<Decimal>().ok()?;
+                available.checked_add(hold)
+            })
     }
 
     fn order_list(&mut self, ui: &mut egui::Ui) {
@@ -1383,7 +1763,7 @@ impl App {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.small_button("Pilih pair").clicked() {
-                        self.tab = Tab::Markets;
+                        self.open_tab(Tab::Markets);
                     }
                 });
             });
@@ -1810,6 +2190,122 @@ fn book_side(
             )
         });
     }
+}
+
+fn preferred_account_pair<'a>(markets: &'a [PairView], asset: &str) -> Option<&'a PairView> {
+    markets
+        .iter()
+        .filter(|pair| {
+            pair.account_asset.eq_ignore_ascii_case(asset) || pair.base.eq_ignore_ascii_case(asset)
+        })
+        .min_by_key(|pair| {
+            let priority = if pair.quote.eq_ignore_ascii_case("IDR") {
+                0
+            } else if pair.quote.eq_ignore_ascii_case("USDT") {
+                1
+            } else {
+                2
+            };
+            (
+                !pair.account_asset.eq_ignore_ascii_case(asset),
+                !pair.active,
+                priority,
+                pair.id.as_str(),
+            )
+        })
+}
+
+fn decimal_metric(value: Option<Decimal>, unit: &str, precision: Option<u32>) -> String {
+    value.map_or_else(
+        || "—".to_owned(),
+        |value| {
+            let rounded = precision.map_or(value, |digits| value.round_dp(digits));
+            let display = if rounded.is_zero() { value } else { rounded };
+            format!("{} {unit}", decimal_number(display))
+        },
+    )
+}
+
+fn signed_decimal(value: Decimal, precision: u32) -> String {
+    let rounded = value.round_dp(precision);
+    let prefix = if rounded > Decimal::ZERO { "+" } else { "" };
+    format!("{prefix}{}", decimal_number(rounded))
+}
+
+fn position_unavailable_text(reason: PositionUnavailable) -> &'static str {
+    match reason {
+        PositionUnavailable::InvalidBalance => {
+            "Saldo aset belum dapat dipastikan dari respons Indodax."
+        }
+        PositionUnavailable::IncompleteHistory => {
+            "Riwayat yang dimuat belum cukup untuk menentukan modal posisi."
+        }
+        PositionUnavailable::OtherPairActivity => {
+            "Aset ini juga berfungsi sebagai mata uang quote di pasar lain. Riwayat satu pair belum mencakup semua perubahan saldo."
+        }
+        PositionUnavailable::InvalidFill => {
+            "Sebagian data eksekusi tidak dapat dipakai untuk menghitung modal."
+        }
+        PositionUnavailable::InsufficientInventory => {
+            "Riwayat yang dimuat belum mencakup pembelian yang mendasari seluruh transaksi jual."
+        }
+        PositionUnavailable::BalanceMismatch => {
+            "Jumlah hasil rekonstruksi riwayat berbeda dari saldo aset."
+        }
+        PositionUnavailable::UnsupportedFeeCurrency => {
+            "Konversi biaya pembelian yang dibayar dalam aset lain belum tersedia."
+        }
+        PositionUnavailable::ArithmeticLimit => "Nilai yang diterima melampaui batas perhitungan.",
+    }
+}
+
+fn account_fill_row(ui: &mut egui::Ui, fill: &TradeFill) {
+    let (side, color) = side_label(fill.side);
+    let receipt = format!(
+        "ID transaksi {} · ID pesanan {}",
+        fill.trade_id, fill.order_id
+    );
+    ui.label(figures(
+        wib_time(fill.timestamp_ms / 1000, "%d/%m/%y %H:%M:%S"),
+        MUTED,
+    ))
+    .on_hover_text(receipt);
+    ui.label(RichText::new(side).color(color));
+    ui.label(figures(decimal_number(fill.price), TEXT));
+    ui.label(figures(decimal_number(fill.quantity), TEXT));
+
+    let amount = decimal_number(fill.quote_quantity);
+    if fill.quote_quantity_exact {
+        ui.label(figures(amount, TEXT));
+    } else {
+        ui.label(figures(format!("≈ {amount}"), TEXT))
+            .on_hover_text("Estimasi nilai dari harga × jumlah aset.");
+    }
+    match &fill.commission {
+        Some(fee) if fee.amount.is_zero() => {
+            ui.label(figures("0", MUTED));
+        }
+        Some(fee) => {
+            if let Some(asset) = &fee.asset {
+                ui.label(figures(
+                    format!(
+                        "{} {}",
+                        decimal_number(fee.amount),
+                        asset.to_ascii_uppercase()
+                    ),
+                    MUTED,
+                ));
+            } else {
+                ui.label(figures(decimal_number(fee.amount), MUTED))
+                    .on_hover_text("Aset biaya tidak dilaporkan oleh Indodax.");
+            }
+        }
+        None => {
+            ui.label(quiet("—"))
+                .on_hover_text("Biaya tidak dilaporkan oleh Indodax.");
+        }
+    }
+    ui.end_row();
 }
 
 fn api_label(version: ApiVersion) -> &'static str {

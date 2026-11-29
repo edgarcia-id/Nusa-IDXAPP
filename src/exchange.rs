@@ -28,6 +28,9 @@ const CLOCK_MAX_RTT: Duration = Duration::from_secs(2);
 const CLOCK_MAX_SKEW: Duration = Duration::from_secs(600);
 const TIMESTAMP_MARGIN_MS: u128 = 350;
 pub const RECENT_TRADE_LIMIT: usize = 500;
+pub const TRADE_HISTORY_WINDOW_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+const TRADE_HISTORY_PAGE_LIMIT: usize = 1000;
+const TRADE_HISTORY_MAX_PAGES: usize = 7;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ApiVersion {
@@ -207,6 +210,37 @@ pub struct PublicTrade {
     pub timestamp_secs: u64,
     pub price: Decimal,
     pub quote_quantity: Decimal,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TradeCommission {
+    pub amount: Decimal,
+    /// Legacy fills report a fee without identifying the asset.
+    pub asset: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TradeFill {
+    pub trade_id: String,
+    pub order_id: String,
+    pub timestamp_ms: u64,
+    pub side: Side,
+    pub price: Decimal,
+    pub quantity: Decimal,
+    pub quote_quantity: Decimal,
+    /// V2 reports the gross quote amount, with the exchange's rounding.
+    pub quote_quantity_exact: bool,
+    pub commission: Option<TradeCommission>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TradeHistory {
+    pub fills: Vec<TradeFill>,
+    /// True when the requested window was paginated fully. Exchange retention may still apply.
+    pub complete: bool,
+    pub from_ms: u64,
+    pub to_ms: u64,
+    pub warning: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -416,6 +450,87 @@ impl Indodax {
             &[("symbol", &pair.api_symbol()), ("limit", "10")],
         )?;
         Ok((parse_depth(&value["bids"])?, parse_depth(&value["asks"])?))
+    }
+
+    pub fn history_now_ms(&self) -> ApiResult<u64> {
+        let (timestamp, _) = self.signed_time()?;
+        timestamp
+            .parse()
+            .map_err(|_| ApiError::new("Waktu server Indodax tidak terbaca."))
+    }
+
+    pub fn trade_history(
+        &self,
+        credentials: &Credentials,
+        pair: &Pair,
+        from_ms: u64,
+        to_ms: u64,
+    ) -> ApiResult<TradeHistory> {
+        if from_ms >= to_ms || to_ms > i64::MAX as u64 || to_ms - from_ms > TRADE_HISTORY_WINDOW_MS
+        {
+            return Err(ApiError::new(
+                "Rentang permintaan riwayat transaksi harus lebih dari nol dan maksimal tujuh hari.",
+            ));
+        }
+        let resolution_ms = match credentials.version {
+            ApiVersion::V1 => 1000,
+            ApiVersion::V2 => 1,
+        };
+        collect_trade_history(
+            from_ms,
+            to_ms,
+            resolution_ms,
+            TRADE_HISTORY_PAGE_LIMIT,
+            TRADE_HISTORY_MAX_PAGES,
+            |start, end| self.trade_history_page(credentials, pair, start, end),
+        )
+    }
+
+    fn trade_history_page(
+        &self,
+        credentials: &Credentials,
+        pair: &Pair,
+        from_ms: u64,
+        to_ms: u64,
+    ) -> ApiResult<Vec<TradeFill>> {
+        let limit = TRADE_HISTORY_PAGE_LIMIT.to_string();
+        let data = match credentials.version {
+            ApiVersion::V1 => self
+                .private_v1(
+                    credentials,
+                    "tradeHistory",
+                    &[
+                        ("pair", &pair.ticker_id),
+                        ("since", &(from_ms / 1000).to_string()),
+                        ("end", &to_ms.div_ceil(1000).to_string()),
+                        ("count", &limit),
+                        ("order", "desc"),
+                    ],
+                    None,
+                )
+                .map_err(|mut error| {
+                    if !error.is_rate_limited() {
+                        error.message.push_str(
+                            " Indodax menjadwalkan penghentian riwayat V1 pada 7 April 2026. Gunakan API Key V2 dengan izin Reading untuk riwayat.",
+                        );
+                    }
+                    error
+                })?,
+            ApiVersion::V2 => self.private_v2(
+                credentials,
+                Method::GET,
+                "/api/v2/myTrades",
+                &[
+                    ("symbol", &pair.id),
+                    ("startTime", &from_ms.to_string()),
+                    ("endTime", &to_ms.to_string()),
+                    ("limit", &limit),
+                    ("sort", "desc"),
+                ],
+                None,
+            )?,
+        };
+        parse_history_page(&data, pair, credentials.version)
     }
 
     pub fn account(&self, credentials: &Credentials) -> ApiResult<Vec<Balance>> {
@@ -843,6 +958,200 @@ fn aggregate_candles(candles: Vec<Candle>, bucket_seconds: u64) -> Vec<Candle> {
         }
     }
     result
+}
+
+fn collect_trade_history(
+    from_ms: u64,
+    to_ms: u64,
+    resolution_ms: u64,
+    page_limit: usize,
+    max_pages: usize,
+    mut fetch: impl FnMut(u64, u64) -> ApiResult<Vec<TradeFill>>,
+) -> ApiResult<TradeHistory> {
+    let mut pending = vec![(from_ms, to_ms)];
+    let mut fills = HashMap::<(String, String), TradeFill>::new();
+    let mut warning = None;
+    for request in 0..max_pages {
+        let Some((start, end)) = pending.pop() else {
+            break;
+        };
+        let page = match fetch(start, end) {
+            Ok(page) => page,
+            Err(error) if request == 0 => return Err(error),
+            Err(error) => {
+                warning = Some(error.to_string());
+                break;
+            }
+        };
+        let saturated = page.len() >= page_limit;
+        let request_start = start - start % resolution_ms;
+        let request_end = end.div_ceil(resolution_ms) * resolution_ms;
+        for fill in page {
+            if !(request_start..=request_end).contains(&fill.timestamp_ms) {
+                warning.get_or_insert_with(|| {
+                    "Indodax mengembalikan transaksi di luar rentang permintaan.".to_owned()
+                });
+                continue;
+            }
+            // V1 query boundaries are rounded to seconds. Keep the requested outer bounds.
+            if (from_ms..=to_ms).contains(&fill.timestamp_ms) {
+                let key = (fill.trade_id.clone(), fill.order_id.clone());
+                match fills.entry(key) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(fill);
+                    }
+                    std::collections::hash_map::Entry::Occupied(entry) if entry.get() != &fill => {
+                        warning.get_or_insert_with(|| {
+                            "Ditemukan data berbeda untuk transaksi yang sama.".to_owned()
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if saturated {
+            let midpoint = start + (end - start) / 2;
+            if midpoint - start > resolution_ms && end - midpoint > resolution_ms {
+                // Overlap split boundaries and deduplicate so fills with the same time survive.
+                pending.push((start, midpoint + resolution_ms));
+                pending.push((midpoint - resolution_ms, end));
+            } else {
+                warning.get_or_insert_with(|| {
+                    "Batas jumlah riwayat Indodax tercapai pada waktu transaksi yang sama."
+                        .to_owned()
+                });
+            }
+        }
+    }
+    if !pending.is_empty() {
+        warning.get_or_insert_with(|| {
+            "Batas halaman riwayat tercapai. Sebagian transaksi mungkin belum dimuat.".to_owned()
+        });
+    }
+    let mut fills = fills.into_values().collect::<Vec<_>>();
+    fills.sort_unstable_by(|left, right| {
+        left.timestamp_ms
+            .cmp(&right.timestamp_ms)
+            .then_with(|| left.trade_id.len().cmp(&right.trade_id.len()))
+            .then_with(|| left.trade_id.cmp(&right.trade_id))
+            .then_with(|| left.order_id.cmp(&right.order_id))
+    });
+    Ok(TradeHistory {
+        fills,
+        complete: warning.is_none(),
+        from_ms,
+        to_ms,
+        warning,
+    })
+}
+
+fn parse_history_page(
+    value: &Value,
+    pair: &Pair,
+    version: ApiVersion,
+) -> ApiResult<Vec<TradeFill>> {
+    let rows = match version {
+        ApiVersion::V1 => &value["trades"],
+        ApiVersion::V2 => &value["data"],
+    }
+    .as_array()
+    .ok_or_else(|| ApiError::new("Format riwayat transaksi Indodax tidak dikenal."))?;
+    rows.iter()
+        .map(|row| parse_trade_fill(row, pair, version))
+        .collect()
+}
+
+fn parse_trade_fill(row: &Value, pair: &Pair, version: ApiVersion) -> ApiResult<TradeFill> {
+    let price = required_decimal(&row["price"], "harga transaksi")?;
+    let (trade_id, order_id, time, side, quantity, quote_quantity, commission) = match version {
+        ApiVersion::V1 => {
+            let quantity = required_decimal(&row[&pair.traded_currency], "jumlah transaksi")?;
+            let quote_quantity = price
+                .checked_mul(quantity)
+                .ok_or_else(|| ApiError::new("Nilai transaksi V1 terlalu besar."))?;
+            let time = history_timestamp(&row["trade_time"])?;
+            let time = if time < 100_000_000_000 {
+                time * 1000
+            } else {
+                time
+            };
+            (
+                required_id(&row["trade_id"], "ID transaksi")?,
+                required_id(&row["order_id"], "ID order")?,
+                time,
+                Side::parse(&row["type"])?,
+                quantity,
+                quote_quantity,
+                parse_trade_commission(&row["fee"], None)?,
+            )
+        }
+        ApiVersion::V2 => {
+            let symbol = row["symbol"].as_str().unwrap_or_default();
+            if !symbol.eq_ignore_ascii_case(&pair.id)
+                && !symbol.eq_ignore_ascii_case(&pair.ticker_id)
+            {
+                return Err(ApiError::new(
+                    "Pair dalam riwayat transaksi berbeda dari permintaan.",
+                ));
+            }
+            let is_buyer = row["isBuyer"].as_bool().ok_or_else(|| {
+                ApiError::new("Sisi dalam riwayat transaksi Indodax tidak terbaca.")
+            })?;
+            (
+                required_id(&row["tradeId"], "ID transaksi")?,
+                required_id(&row["orderId"], "ID order")?,
+                history_timestamp(&row["time"])?,
+                if is_buyer { Side::Buy } else { Side::Sell },
+                required_decimal(&row["qty"], "jumlah transaksi")?,
+                required_decimal(&row["quoteQty"], "nilai transaksi")?,
+                parse_trade_commission(&row["commission"], row["commissionAsset"].as_str())?,
+            )
+        }
+    };
+    if price <= Decimal::ZERO || quantity <= Decimal::ZERO || quote_quantity < Decimal::ZERO {
+        return Err(ApiError::new(
+            "Nilai dalam riwayat transaksi Indodax tidak konsisten.",
+        ));
+    }
+    Ok(TradeFill {
+        trade_id,
+        order_id,
+        timestamp_ms: time,
+        side,
+        price,
+        quantity,
+        quote_quantity,
+        quote_quantity_exact: version == ApiVersion::V2,
+        commission,
+    })
+}
+
+fn history_timestamp(value: &Value) -> ApiResult<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str()?.parse().ok())
+        .filter(|time| *time > 0)
+        .ok_or_else(|| ApiError::new("Waktu transaksi Indodax tidak terbaca."))
+}
+
+fn parse_trade_commission(
+    value: &Value,
+    asset: Option<&str>,
+) -> ApiResult<Option<TradeCommission>> {
+    if value.is_null()
+        || value
+            .as_str()
+            .is_some_and(|amount| amount.trim().is_empty())
+    {
+        return Ok(None);
+    }
+    Ok(Some(TradeCommission {
+        amount: required_decimal(value, "biaya transaksi")?,
+        asset: asset
+            .map(str::trim)
+            .filter(|asset| !asset.is_empty())
+            .map(str::to_ascii_uppercase),
+    }))
 }
 
 fn parse_depth(value: &Value) -> ApiResult<Vec<(Decimal, Decimal)>> {
@@ -1300,6 +1609,161 @@ mod tests {
                 println!("{id} {}: {} candles", range.label(), candles.len());
             }
         }
+    }
+    fn history_pair() -> Pair {
+        serde_json::from_value(serde_json::json!({
+            "id":"btcidr", "ticker_id":"btc_idr", "description":"BTC/IDR",
+            "base_currency":"idr", "traded_currency":"btc", "traded_currency_unit":"BTC",
+            "quantity_increment":"0.00000001", "trade_min_base_currency":10000
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn v2_history_preserves_rounded_quote_and_fee_denomination() {
+        let raw = serde_json::json!({"data":[{
+            "tradeId":72057594037936570_u64, "orderId":"btcidr-limit-3568",
+            "symbol":"BTCIDR", "price":"1564455", "qty":"0.1", "quoteQty":156445,
+            "commission":"468", "commissionAsset":"idr", "isBuyer":true, "time":1723442692520_u64
+        }]});
+        let page = parse_history_page(&raw, &history_pair(), ApiVersion::V2).unwrap();
+        let trade = &page[0];
+        assert_eq!(trade.trade_id, "72057594037936570");
+        assert_eq!(trade.order_id, "btcidr-limit-3568");
+        assert_eq!(trade.timestamp_ms, 1723442692520);
+        assert_eq!(trade.side, Side::Buy);
+        assert_eq!(trade.quote_quantity, Decimal::from(156445));
+        assert!(trade.quote_quantity_exact);
+        assert_eq!(
+            trade.commission,
+            Some(TradeCommission {
+                amount: Decimal::from(468),
+                asset: Some("IDR".to_owned()),
+            })
+        );
+        assert!(parse_history_page(&raw, &history_pair(), ApiVersion::V1).is_err());
+        assert!(
+            parse_history_page(
+                &serde_json::json!({"data":[]}),
+                &history_pair(),
+                ApiVersion::V2
+            )
+            .unwrap()
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn v1_history_converts_seconds_and_keeps_fee_currency_unknown() {
+        let raw = serde_json::json!({"trades":[{
+            "trade_id":"17393994", "order_id":59636253, "type":"sell",
+            "btc":"0.00313482", "price":"107202000", "fee":"0.00001", "trade_time":"1578645297"
+        }]});
+        let page = parse_history_page(&raw, &history_pair(), ApiVersion::V1).unwrap();
+        let trade = &page[0];
+        assert_eq!(trade.timestamp_ms, 1578645297000);
+        assert_eq!(trade.side, Side::Sell);
+        assert_eq!(
+            trade.quantity,
+            Decimal::from_str_exact("0.00313482").unwrap()
+        );
+        assert_eq!(trade.quote_quantity, trade.price * trade.quantity);
+        assert!(!trade.quote_quantity_exact);
+        assert_eq!(
+            trade.commission,
+            Some(TradeCommission {
+                amount: Decimal::from_str_exact("0.00001").unwrap(),
+                asset: None,
+            })
+        );
+    }
+
+    fn history_fill(id: &str, order: &str, time: u64) -> TradeFill {
+        TradeFill {
+            trade_id: id.to_owned(),
+            order_id: order.to_owned(),
+            timestamp_ms: time,
+            side: Side::Buy,
+            price: Decimal::ONE,
+            quantity: Decimal::ONE,
+            quote_quantity: Decimal::ONE,
+            quote_quantity_exact: true,
+            commission: None,
+        }
+    }
+
+    #[test]
+    fn history_pages_overlap_exclusive_boundaries_and_deduplicate_fills() {
+        let trades = [
+            history_fill("13", "a", 1080),
+            history_fill("12", "a", 1070),
+            history_fill("11", "a", 1050),
+            history_fill("11", "b", 1050),
+            history_fill("10", "b", 1020),
+        ];
+        let mut calls = Vec::new();
+        let result = collect_trade_history(1000, 1100, 1, 3, 12, |start, end| {
+            calls.push((start, end));
+            Ok(trades
+                .iter()
+                .filter(|fill| start < fill.timestamp_ms && fill.timestamp_ms < end)
+                .take(3)
+                .cloned()
+                .collect())
+        })
+        .unwrap();
+        assert!(calls.len() > 1);
+        assert!(result.complete);
+        assert_eq!(result.from_ms, 1000);
+        assert_eq!(result.to_ms, 1100);
+        assert!(result.warning.is_none());
+        let ordered = result
+            .fills
+            .iter()
+            .map(|fill| (fill.trade_id.as_str(), fill.order_id.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ordered,
+            [
+                ("10", "b"),
+                ("11", "a"),
+                ("11", "b"),
+                ("12", "a"),
+                ("13", "a")
+            ]
+        );
+    }
+
+    #[test]
+    fn history_preserves_partial_fills_when_budget_or_later_page_fails() {
+        let fills = [history_fill("10", "a", 1020), history_fill("11", "b", 1050)];
+        let limited =
+            collect_trade_history(1000, 1100, 1, 2, 1, |_, _| Ok(fills.to_vec())).unwrap();
+        assert_eq!(limited.fills, fills);
+        assert!(!limited.complete);
+        assert!(limited.warning.is_some());
+
+        let mut requests = 0;
+        let failed = collect_trade_history(1000, 1100, 1, 2, 7, |_, _| {
+            requests += 1;
+            if requests == 1 {
+                Ok(fills.to_vec())
+            } else {
+                Err(ApiError::rate_limited())
+            }
+        })
+        .unwrap();
+        assert_eq!(requests, 2);
+        assert_eq!(failed.fills, fills);
+        assert!(!failed.complete);
+        assert!(failed.warning.is_some());
+
+        let saturated_same_time = [history_fill("10", "a", 1050), history_fill("11", "b", 1050)];
+        let incomplete =
+            collect_trade_history(1049, 1051, 1, 2, 7, |_, _| Ok(saturated_same_time.to_vec()))
+                .unwrap();
+        assert_eq!(incomplete.fills, saturated_same_time);
+        assert!(!incomplete.complete);
     }
     #[test]
     fn order_book_preserves_decimal_prices_and_quantities() {
